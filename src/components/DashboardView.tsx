@@ -206,17 +206,15 @@ export default function DashboardView({
       <div className="mx-auto max-w-7xl space-y-6">
         {/* Page heading */}
         
-<header className="relative isolate overflow-hidden rounded-2xl bg-[#183D32]">
-  <img
-    src="/african-farmers.jpg"
-    alt=""
-    aria-hidden="true"
-    className="absolute inset-0 -z-20 h-full w-full object-cover object-center"
-  />
+<header
+  className="relative overflow-hidden rounded-2xl bg-[#183D32] bg-cover bg-center"
+  style={{
+    backgroundImage:
+      "linear-gradient(90deg, rgba(16,46,37,0.95) 0%, rgba(24,61,50,0.65) 50%, rgba(24,61,50,0.10) 100%), url('/african-farmers.jpg')",
+  }}
+>
+  <div className="relative flex min-h-[280px] flex-col justify-between gap-6 p-6 sm:flex-row sm:items-end sm:p-9">
 
-  <div className="absolute inset-0 -z-10 bg-gradient-to-r from-[#102E25]/95 via-[#183D32]/75 to-[#183D32]/20" />
-
-  <div className="flex min-h-[260px] flex-col justify-between gap-6 p-6 sm:flex-row sm:items-end sm:p-9">
     <div className="max-w-2xl">
       <p className="text-sm font-semibold tracking-[0.18em] text-[#DDEFE4]">
         ENFARM · SMART AGRICULTURE
@@ -226,7 +224,7 @@ export default function DashboardView({
         Better farming starts with better information.
       </h1>
 
-      <p className="mt-3 max-w-xl text-sm leading-6 text-white/85 sm:text-base">
+      <p className="mt-3 max-w-xl text-sm leading-6 text-white/90 sm:text-base">
         Monitor recorded crop analyses, review alerts, and connect with
         farmers through one agricultural support platform.
       </p>
@@ -240,9 +238,9 @@ export default function DashboardView({
       <Camera className="h-4 w-4" />
       Analyse a crop
     </button>
+
   </div>
 </header>
-
         
 
         {/* Summary metrics */}
