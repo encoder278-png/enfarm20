@@ -17,6 +17,9 @@ import {
   Activity,
   Sprout,
   ShieldCheck,
+Cpu,
+CircuitBoard,
+WifiOff,
 } from 'lucide-react';
 
 import type {
