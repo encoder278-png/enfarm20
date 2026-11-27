@@ -278,6 +278,79 @@ export default function DashboardView({
             onClick={() => setActiveTab('ANALYSIS_RESULTS' as Tab)}
           />
         </div>
+        {/* Rover hardware overview */}
+<Card>
+  <SectionHeading
+    icon={<Cpu className="h-5 w-5" />}
+    title="EnFarm Rover"
+    detail="Agricultural robotics prototype"
+  />
+
+  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+
+    <div className="rounded-xl bg-[#F6F8F3] p-4">
+      <Cpu className="mb-3 h-6 w-6 text-[#315C47]" />
+      <p className="text-sm text-[#718076]">
+        Main controller
+      </p>
+      <p className="mt-1 font-semibold text-[#183D32]">
+        Arduino UNO
+      </p>
+      <p className="mt-1 text-xs text-[#718076]">
+        Rover movement control
+      </p>
+    </div>
+
+    <div className="rounded-xl bg-[#F6F8F3] p-4">
+      <CircuitBoard className="mb-3 h-6 w-6 text-[#315C47]" />
+      <p className="text-sm text-[#718076]">
+        Motor controller
+      </p>
+      <p className="mt-1 font-semibold text-[#183D32]">
+        L298N
+      </p>
+      <p className="mt-1 text-xs text-[#718076]">
+        Motor speed and direction
+      </p>
+    </div>
+
+    <div className="rounded-xl bg-[#F6F8F3] p-4">
+      <Activity className="mb-3 h-6 w-6 text-[#315C47]" />
+      <p className="text-sm text-[#718076]">
+        Development stage
+      </p>
+      <p className="mt-1 font-semibold text-[#183D32]">
+        Hardware prototype
+      </p>
+      <p className="mt-1 text-xs text-[#718076]">
+        Physical movement system
+      </p>
+    </div>
+
+    <div className="rounded-xl bg-[#F6F8F3] p-4">
+      <WifiOff className="mb-3 h-6 w-6 text-[#718076]" />
+      <p className="text-sm text-[#718076]">
+        Cloud connectivity
+      </p>
+      <p className="mt-1 font-semibold text-[#183D32]">
+        Not connected
+      </p>
+      <p className="mt-1 text-xs text-[#718076]">
+        Live telemetry integration pending
+      </p>
+    </div>
+
+  </div>
+
+  <button
+    type="button"
+    onClick={() => setActiveTab('UPLOAD_ANALYSIS' as Tab)}
+    className="mt-5 inline-flex items-center gap-2 rounded-xl bg-[#183D32] px-5 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#315C47]"
+  >
+    Open Rover Monitoring
+    <ChevronRight className="h-4 w-4" />
+  </button>
+</Card>
 
         {/* Main content */}
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
