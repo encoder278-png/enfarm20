@@ -243,49 +243,6 @@ useEffect(() => {
       {/* Main application panel */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
 
-        {/* Header */}
-        <header className="h-19 shrink-0 bg-[#0d131f] border-b border-slate-800/50 px-6 flex items-center justify-between gap-6 select-none z-10 w-full">
-
-          <div className="relative w-96 hidden sm:block">
-            <Search className="absolute left-3.5 top-3 w-4.5 h-4.5 text-slate-500" />
-
-            <input
-              type="text"
-              placeholder="Search..."
-              className="w-full bg-[#151c28] border border-slate-800/80 rounded-xl py-2 pl-10 pr-4 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-slate-700 focus:ring-1 focus:ring-slate-800 transition-all cursor-text font-sans"
-              id="global-search-entry"
-            />
-          </div>
-
-          <div className="flex items-center gap-4.5 ml-auto">
-
-            {/* Notifications */}
-            <button
-              id="top-notification-bell"
-              onClick={() => setActiveTab(Tab.ALERTS_CENTER)}
-              className="relative w-10 h-10 rounded-xl bg-[#151c28] border border-slate-800 hover:border-slate-700 flex items-center justify-center text-slate-400 hover:text-white transition-all cursor-pointer"
-              aria-label="Open alerts"
-            >
-              <Bell className="w-4.5 h-4.5" />
-
-              {unreadAlertsCount > 0 && (
-                <span className="absolute top-2 right-2 w-2 h-2 rounded-full bg-rose-500" />
-              )}
-            </button>
-
-            {/* Weather status: no invented readings */}
-            <button
-              onClick={() => setActiveTab(Tab.WEATHER_INTELLIGENCE)}
-              className="bg-[#151c28] border border-slate-800/80 hover:border-slate-700/80 px-3.5 py-2.5 rounded-xl flex items-center gap-2 transition-all"
-            >
-              <CloudSun className="w-4 h-4 text-slate-400" />
-              <span className="text-xs font-semibold text-slate-300">
-                Weather unavailable
-              </span>
-            </button>
-
-          </div>
-        </header>
 
         {/* Main content */}
         <main className="flex-1 min-h-0 bg-[#0b0e14] relative overflow-hidden">
