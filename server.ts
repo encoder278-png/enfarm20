@@ -25,7 +25,57 @@ function verifyMetaWebhookSignature(req: any): boolean {
   if (!appSecret || !signature || !Buffer.isBuffer(rawBody)) {
     return false;
   }
+async function sendMetaWhatsAppText(
+  to: string,
+  body: string
+): Promise<void> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
 
+  if (!accessToken || !phoneNumberId || !apiVersion) {
+    throw new Error("Meta WhatsApp environment variables are missing");
+  }
+
+  const recipient = to
+    .replace(/^wa_/, "")
+    .replace(/^whatsapp:/, "")
+    .replace(/^\+/, "")
+    .replace(/\D/g, "");
+
+  if (!recipient || !body.trim()) {
+    throw new Error("Invalid WhatsApp recipient or message");
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: recipient,
+        type: "text",
+        text: {
+          preview_url: false,
+          body,
+        },
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errorDetails = await response.text();
+
+    throw new Error(
+      `Meta WhatsApp send failed (${response.status}): ${errorDetails}`
+    );
+  }
+}
   const expectedSignature =
     "sha256=" +
     createHmac("sha256", appSecret)
