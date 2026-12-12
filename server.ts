@@ -36,6 +36,55 @@ async function sendMetaWhatsAppText(
   if (!accessToken || !phoneNumberId || !apiVersion) {
     throw new Error("Meta WhatsApp environment variables are missing");
   }
+  async function sendMetaWhatsAppTypingIndicator(
+  to: string,
+  messageId: string
+): Promise<void> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
+
+  if (!accessToken || !phoneNumberId || !apiVersion) {
+    throw new Error("Meta WhatsApp environment variables are missing");
+  }
+
+  const recipient = to
+    .replace(/^wa_/, "")
+    .replace(/^whatsapp:/, "")
+    .replace(/^\+/, "")
+    .replace(/\D/g, "");
+
+  if (!recipient || !messageId) {
+    throw new Error("Invalid recipient or incoming message ID");
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        status: "read",
+        message_id: messageId,
+        typing_indicator: {
+          type: "text",
+        },
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errorDetails = await response.text();
+
+    throw new Error(
+      `Meta typing indicator failed (${response.status}): ${errorDetails}`
+    );
+  }
+}
 
   const recipient = to
     .replace(/^wa_/, "")
