@@ -17,10 +17,30 @@ const aiRateLimit = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+function verifyMetaWebhookSignature(req: any): boolean {
+  const appSecret = process.env.META_APP_SECRET;
+  const signature = req.headers["x-hub-signature-256"];
+  const rawBody = req.rawBody;
 
-// Lazy initialization of Gemini client (images only)
+  if (!appSecret || !signature || !Buffer.isBuffer(rawBody)) {
+    return false;
+  }
 
+  const expectedSignature =
+    "sha256=" +
+    createHmac("sha256", appSecret)
+      .update(rawBody)
+      .digest("hex");
 
+  const received = Buffer.from(signature);
+  const expected = Buffer.from(expectedSignature);
+
+  if (received.length !== expected.length) {
+    return false;
+  }
+
+  return timingSafeEqual(received, expected);
+}
 // Groq client (all text conversations)
 function getGroqClient(): OpenAI {
   const key = process.env.GROQ_API_KEY;
