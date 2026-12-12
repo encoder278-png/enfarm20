@@ -494,6 +494,25 @@ async function startServer() {
   })
 );
   app.use(express.urlencoded({ limit: "20mb", extended: true }));
+  app.get("/api/whatsapp/meta", (req, res) => {
+  const mode = req.query["hub.mode"];
+  const token = req.query["hub.verify_token"];
+  const challenge = req.query["hub.challenge"];
+
+  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
+
+  if (
+    mode === "subscribe" &&
+    token === verifyToken &&
+    typeof challenge === "string"
+  ) {
+    console.log("Meta WhatsApp webhook verified");
+    return res.status(200).type("text/plain").send(challenge);
+  }
+
+  console.warn("Meta WhatsApp webhook verification failed");
+  return res.sendStatus(403);
+});
 
   // API Route: Health Check
 
