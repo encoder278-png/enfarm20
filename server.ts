@@ -622,6 +622,19 @@ token === verifyToken &&
   console.warn("Meta WhatsApp webhook verification failed");
   return res.sendStatus(403);
 });
+  async function processFarmerText(
+  farmerId: string,
+  incomingMsg: string,
+  initialFarmer: any
+): Promise<string> {
+  let farmer = initialFarmer;
+  let replyText = "";
+
+  // CEN processing will be moved here from the existing
+  // Twilio text-message handler.
+
+  return replyText;
+}
 
   // API Route: Health Check
 
