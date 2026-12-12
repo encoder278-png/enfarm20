@@ -611,7 +611,8 @@ async function startServer() {
 
   if (
     mode === "subscribe" &&
-    token === verifyToken &&
+   !!verifyToken &&
+token === verifyToken &&
     typeof challenge === "string"
   ) {
     console.log("Meta WhatsApp webhook verified");
