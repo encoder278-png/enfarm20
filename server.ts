@@ -17,6 +17,7 @@ const aiRateLimit = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+
 function verifyMetaWebhookSignature(req: any): boolean {
   const appSecret = process.env.META_APP_SECRET;
   const signature = req.headers["x-hub-signature-256"];
@@ -25,6 +26,27 @@ function verifyMetaWebhookSignature(req: any): boolean {
   if (!appSecret || !signature || !Buffer.isBuffer(rawBody)) {
     return false;
   }
+
+  if (typeof signature !== "string") {
+    return false;
+  }
+
+  const expectedSignature =
+    "sha256=" +
+    createHmac("sha256", appSecret)
+      .update(rawBody)
+      .digest("hex");
+
+  const received = Buffer.from(signature);
+  const expected = Buffer.from(expectedSignature);
+
+  if (received.length !== expected.length) {
+    return false;
+  }
+
+  return timingSafeEqual(received, expected);
+}
+
 async function sendMetaWhatsAppText(
   to: string,
   body: string
@@ -36,7 +58,48 @@ async function sendMetaWhatsAppText(
   if (!accessToken || !phoneNumberId || !apiVersion) {
     throw new Error("Meta WhatsApp environment variables are missing");
   }
-  async function sendMetaWhatsAppTypingIndicator(
+
+  const recipient = to
+    .replace(/^wa_/, "")
+    .replace(/^whatsapp:/, "")
+    .replace(/^\+/, "")
+    .replace(/\D/g, "");
+
+  if (!recipient || !body.trim()) {
+    throw new Error("Invalid WhatsApp recipient or message");
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: recipient,
+        type: "text",
+        text: {
+          preview_url: false,
+          body,
+        },
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errorDetails = await response.text();
+
+    throw new Error(
+      `Meta WhatsApp send failed (${response.status}): ${errorDetails}`
+    );
+  }
+}
+
+async function sendMetaWhatsAppTypingIndicator(
   to: string,
   messageId: string
 ): Promise<void> {
@@ -86,60 +149,6 @@ async function sendMetaWhatsAppText(
   }
 }
 
-  const recipient = to
-    .replace(/^wa_/, "")
-    .replace(/^whatsapp:/, "")
-    .replace(/^\+/, "")
-    .replace(/\D/g, "");
-
-  if (!recipient || !body.trim()) {
-    throw new Error("Invalid WhatsApp recipient or message");
-  }
-
-  const response = await fetch(
-    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: recipient,
-        type: "text",
-        text: {
-          preview_url: false,
-          body,
-        },
-      }),
-    }
-  );
-
-  if (!response.ok) {
-    const errorDetails = await response.text();
-
-    throw new Error(
-      `Meta WhatsApp send failed (${response.status}): ${errorDetails}`
-    );
-  }
-}
-  const expectedSignature =
-    "sha256=" +
-    createHmac("sha256", appSecret)
-      .update(rawBody)
-      .digest("hex");
-
-  const received = Buffer.from(signature);
-  const expected = Buffer.from(expectedSignature);
-
-  if (received.length !== expected.length) {
-    return false;
-  }
-
-  return timingSafeEqual(received, expected);
-}
 // Groq client (all text conversations)
 function getGroqClient(): OpenAI {
   const key = process.env.GROQ_API_KEY;
