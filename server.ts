@@ -5,6 +5,7 @@ import OpenAI from "openai";
 import dotenv from "dotenv";
 import { getFarmer, saveFarmer } from "./src/memoryService";
 import twilio from "twilio";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 dotenv.config();
 import rateLimit from "express-rate-limit";
