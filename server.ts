@@ -464,7 +464,14 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   // Increase payload limit for base64 image uploads
-  app.use(express.json({ limit: "20mb" }));
+  app.use(
+  express.json({
+    limit: "20mb",
+    verify: (req, _res, buf) => {
+      (req as any).rawBody = Buffer.from(buf);
+    },
+  })
+);
   app.use(express.urlencoded({ limit: "20mb", extended: true }));
 
   // API Route: Health Check
