@@ -1,168 +1,68 @@
-import express from "express";
+import express, { type Request, type Response } from "express";
 import path from "path";
-import { createServer as createViteServer } from "vite";
-import OpenAI from "openai";
 import dotenv from "dotenv";
-import { getFarmer, saveFarmer } from "./src/memoryService";
+import OpenAI from "openai";
 import twilio from "twilio";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import rateLimit from "express-rate-limit";
+import { createServer as createViteServer } from "vite";
+import {
+  createHmac,
+  timingSafeEqual
+} from "node:crypto";
+
+import {
+  getFarmer,
+  saveFarmer,
+  claimIncomingMessage,
+  markIncomingMessageProcessed,
+  markIncomingMessageFailed
+} from "./src/memoryService";
 
 dotenv.config();
-import rateLimit from "express-rate-limit";
+
+// ======================================================
+// 1. CONFIGURATION
+// ======================================================
+
+const PORT = Number(process.env.PORT) || 3000;
+
+const GROQ_MODEL =
+  process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+
+const GROQ_VISION_MODEL =
+  process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b";
+
+const SUPPORTED_CROPS = [
+  "mahindi",
+  "maharage",
+  "mpunga"
+] as const;
 
 const aiRateLimit = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 20, // 20 requests per IP per 15 minutes
-  message: { error: "Too many requests, please try again later." },
+  windowMs: 15 * 60 * 1000,
+  max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  message: {
+    error: "Too many requests. Please try again later."
+  }
 });
 
-function verifyMetaWebhookSignature(req: any): boolean {
-  const appSecret = process.env.META_APP_SECRET;
-  const signature = req.headers["x-hub-signature-256"];
-  const rawBody = req.rawBody;
-
-  if (!appSecret || !signature || !Buffer.isBuffer(rawBody)) {
-    return false;
-  }
-
-  if (typeof signature !== "string") {
-    return false;
-  }
-
-  const expectedSignature =
-    "sha256=" +
-    createHmac("sha256", appSecret)
-      .update(rawBody)
-      .digest("hex");
-
-  const received = Buffer.from(signature);
-  const expected = Buffer.from(expectedSignature);
-
-  if (received.length !== expected.length) {
-    return false;
-  }
-
-  return timingSafeEqual(received, expected);
-}
-
-async function sendMetaWhatsAppText(
-  to: string,
-  body: string
-): Promise<void> {
-  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
-
-  if (!accessToken || !phoneNumberId || !apiVersion) {
-    throw new Error("Meta WhatsApp environment variables are missing");
-  }
-
-  const recipient = to
-    .replace(/^wa_/, "")
-    .replace(/^whatsapp:/, "")
-    .replace(/^\+/, "")
-    .replace(/\D/g, "");
-
-  if (!recipient || !body.trim()) {
-    throw new Error("Invalid WhatsApp recipient or message");
-  }
-
-  const response = await fetch(
-    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: recipient,
-        type: "text",
-        text: {
-          preview_url: false,
-          body,
-        },
-      }),
-    }
-  );
-
-  if (!response.ok) {
-    const errorDetails = await response.text();
-
-    throw new Error(
-      `Meta WhatsApp send failed (${response.status}): ${errorDetails}`
-    );
-  }
-}
-
-async function sendMetaWhatsAppTypingIndicator(
-  to: string,
-  messageId: string
-): Promise<void> {
-  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
-  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
-
-  if (!accessToken || !phoneNumberId || !apiVersion) {
-    throw new Error("Meta WhatsApp environment variables are missing");
-  }
-
-  const recipient = to
-    .replace(/^wa_/, "")
-    .replace(/^whatsapp:/, "")
-    .replace(/^\+/, "")
-    .replace(/\D/g, "");
-
-  if (!recipient || !messageId) {
-    throw new Error("Invalid recipient or incoming message ID");
-  }
-
-  const response = await fetch(
-    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        status: "read",
-        message_id: messageId,
-        typing_indicator: {
-          type: "text",
-        },
-      }),
-    }
-  );
-
-  if (!response.ok) {
-    const errorDetails = await response.text();
-
-    throw new Error(
-      `Meta typing indicator failed (${response.status}): ${errorDetails}`
-    );
-  }
-}
-
-// Groq client (all text conversations)
-function getGroqClient(): OpenAI {
-  const key = process.env.GROQ_API_KEY;
-  if (!key || key === "" || key === "YOUR_GROQ_API_KEY") {
-    throw new Error("API_KEY_MISSING");
-  }
-  return new OpenAI({
-    apiKey: key,
-    baseURL: "https://api.groq.com/openai/v1",
-  });
-}
-
-const GROQ_MODEL = "openai/gpt-oss-120b";
-const GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
+type FarmerRecord = {
+  farmerId?: string;
+  name?: string | null;
+  region?: string | null;
+  crops?: string[];
+  conversations?: Array<{
+    role: string;
+    text: string;
+    timestamp?: string;
+  }>;
+  diseases?: Array<Record<string, unknown>>;
+  joinedAt?: string;
+  lastActive?: string;
+  [key: string]: any;
+};
 
 type CropAssessment = {
   isPlant: boolean | null;
@@ -176,10 +76,303 @@ type CropAssessment = {
   summary: string;
 };
 
+const REGION_COORDS: Record<
+  string,
+  { lat: number; lon: number }
+> = {
+  mbeya: { lat: -8.9, lon: 33.45 },
+  kilimanjaro: { lat: -3.35, lon: 37.33 },
+  arusha: { lat: -3.37, lon: 36.68 },
+  dodoma: { lat: -6.17, lon: 35.74 },
+  morogoro: { lat: -6.82, lon: 37.66 },
+  mwanza: { lat: -2.52, lon: 32.9 },
+  iringa: { lat: -7.77, lon: 35.69 },
+  tanga: { lat: -5.07, lon: 39.1 },
+  singida: { lat: -4.82, lon: 34.74 }
+};
+
+// ======================================================
+// 2. GROQ CLIENT
+// ======================================================
+
+let groqClient: OpenAI | null = null;
+
+function getGroqClient(): OpenAI {
+  const apiKey = process.env.GROQ_API_KEY;
+
+  if (!apiKey) {
+    throw new Error("GROQ_API_KEY is not configured");
+  }
+
+  if (!groqClient) {
+    groqClient = new OpenAI({
+      apiKey,
+      baseURL: "https://api.groq.com/openai/v1"
+    });
+  }
+
+  return groqClient;
+}
+
+// ======================================================
+// 3. GENERAL HELPERS
+// ======================================================
+
+function cleanPhoneNumber(value: string): string {
+  return String(value || "")
+    .replace(/^whatsapp:/i, "")
+    .replace(/^wa_/i, "")
+    .replace(/[^\d]/g, "");
+}
+
+function safeError(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "Unknown server error";
+}
+
+function parseJsonFromAI(content: string): any {
+  const cleaned = content
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+
+  if (start === -1 || end === -1) {
+    throw new Error("AI did not return valid JSON");
+  }
+
+  return JSON.parse(cleaned.slice(start, end + 1));
+}
+
+function normalizeCrop(value: string): string | null {
+  const crop = String(value || "").toLowerCase();
+
+  if (
+    crop.includes("mahindi") ||
+    crop.includes("maize") ||
+    crop.includes("corn")
+  ) return "mahindi";
+
+  if (
+    crop.includes("maharage") ||
+    crop.includes("beans") ||
+    crop.includes("bean")
+  ) return "maharage";
+
+  if (
+    crop.includes("mpunga") ||
+    crop.includes("rice")
+  ) return "mpunga";
+
+  return null;
+}
+
+function extractProfile(message: string) {
+  const text = message.toLowerCase();
+
+  const regions = Object.keys(REGION_COORDS);
+  const region = regions.find(item => text.includes(item)) || null;
+
+  let name: string | null = null;
+
+  const patterns = [
+    /mimi ni\s+([a-z]+)/i,
+    /jina langu ni\s+([a-z]+)/i,
+    /naitwa\s+([a-z]+)/i
+  ];
+
+  for (const pattern of patterns) {
+    const match = message.match(pattern);
+    if (match) {
+      name = match[1];
+      break;
+    }
+  }
+
+  const crop =
+    normalizeCrop(message) || null;
+
+  return { name, region, crop };
+}
+
+// ======================================================
+// 4. FARMER CONTEXT
+// ======================================================
+
+function buildFarmerContext(farmer: FarmerRecord): string {
+  const recentConversations = (
+    farmer.conversations || []
+  )
+    .slice(-8)
+    .map(item => {
+      const role =
+        item.role === "farmer" ? "Mkulima" : "CEN";
+
+      return `${role}: ${String(item.text || "").slice(0, 700)}`;
+    })
+    .join("\n");
+
+  return `
+TAARIFA ZA MKULIMA:
+Jina: ${farmer.name || "Halijulikani"}
+Mkoa: ${farmer.region || "Haujatajwa"}
+Mazao: ${(farmer.crops || []).join(", ") || "Hayajatajwa"}
+
+MAZUNGUMZO YA KARIBUNI:
+${recentConversations || "Hakuna mazungumzo ya zamani."}
+`;
+}
+
+// ======================================================
+// 5. CEN SYSTEM INSTRUCTIONS
+// ======================================================
+
+function buildCenInstructions(
+  farmer: FarmerRecord
+): string {
+  return `
+${buildFarmerContext(farmer)}
+
+Wewe ni CEN, msaidizi wa kilimo wa EnFarm nchini Tanzania.
+
+LENGO:
+Kusaidia wakulima na maafisa ugani kupata taarifa na kufanya maamuzi bora.
+Wewe humsaidia mkulima lakini huchukui nafasi ya afisa ugani.
+
+MAZAO YANAYOSAIDIWA:
+1. Mahindi (maize)
+2. Maharage (beans)
+3. Mpunga (rice)
+
+Usitoe utambuzi maalumu wa zao ambalo halipo kwenye orodha hii.
+Eleza kwa heshima kuwa kwa sasa CEN inasaidia mahindi, maharage na mpunga.
+
+LUGHA:
+- Jibu kwa Kiswahili rahisi.
+- Tumia sentensi fupi na zinazoeleweka.
+- Epuka maneno magumu yasiyoelezwa.
+
+KANUNI ZA USHAURI:
+- Usibuni ugonjwa, mdudu, dalili, takwimu au matokeo.
+- Tofautisha dalili zinazoonekana na sababu zinazowezekana.
+- Usiseme ugonjwa umethibitishwa ikiwa ushahidi hautoshi.
+- Kama taarifa haitoshi, uliza swali moja muhimu.
+- Toa hatua salama na zinazotekelezeka.
+- Usibuni majina ya dawa, viwango au dozi.
+- Kwa viuatilifu, mkumbushe mkulima kufuata lebo iliyoidhinishwa na ushauri wa afisa ugani.
+- Ikiwa tatizo ni kali, linaenea au halipungui, pendekeza kuwasiliana na afisa ugani.
+- Usidai kuwa umewasiliana na afisa ikiwa mfumo haujafanya hivyo.
+- Usibuni taarifa za hali ya hewa au sensa.
+
+JIBU:
+- Jibu swali moja kwa moja.
+- Liwe fupi na la vitendo.
+- Malizia kwa hatua moja inayofaa kuchukuliwa sasa.
+- Ikiwa swali halihusu kilimo, elekeza mazungumzo kwenye kilimo.
+`;
+}
+
+// ======================================================
+// 6. CEN TEXT PROCESSING
+// ======================================================
+
+async function processFarmerText(
+  farmerId: string,
+  incomingMessage: string
+): Promise<string> {
+  const farmer = (
+    await getFarmer(farmerId)
+  ) as FarmerRecord | null;
+
+  const currentFarmer: FarmerRecord = farmer || {
+    farmerId,
+    crops: [],
+    conversations: [],
+    diseases: []
+  };
+
+  const client = getGroqClient();
+
+  const history = (
+    currentFarmer.conversations || []
+  )
+    .slice(-8)
+    .map(item => ({
+      role: item.role === "farmer"
+        ? "user" as const
+        : "assistant" as const,
+      content: String(item.text || "").slice(0, 1500)
+    }));
+
+  const completion = await client.chat.completions.create({
+    model: GROQ_MODEL,
+    messages: [
+      {
+        role: "system",
+        content: buildCenInstructions(currentFarmer)
+      },
+      ...history,
+      {
+        role: "user",
+        content: incomingMessage
+      }
+    ],
+    temperature: 0.2,
+    max_tokens: 500
+  });
+
+  const reply =
+    completion.choices[0]?.message?.content?.trim() ||
+    "Samahani, sijapata jibu kwa sasa. Tafadhali jaribu tena.";
+
+  const profile = extractProfile(incomingMessage);
+  const now = new Date().toISOString();
+
+  const oldCrops = currentFarmer.crops || [];
+
+  const updatedCrops =
+    profile.crop && !oldCrops.includes(profile.crop)
+      ? [...oldCrops, profile.crop]
+      : oldCrops;
+
+  await saveFarmer(farmerId, {
+    ...currentFarmer,
+    farmerId,
+    name: profile.name || currentFarmer.name || null,
+    region: profile.region || currentFarmer.region || null,
+    crops: updatedCrops,
+    conversations: [
+      ...(currentFarmer.conversations || []).slice(-18),
+      {
+        role: "farmer",
+        text: incomingMessage,
+        timestamp: now
+      },
+      {
+        role: "cen",
+        text: reply,
+        timestamp: now
+      }
+    ],
+    lastMessage: incomingMessage,
+    lastResponse: reply,
+    lastActive: now
+  });
+
+  return reply;
+}
+
+// ======================================================
+// 7. CROP IMAGE ANALYSIS
+// ======================================================
+
 async function analyzeCropImage(
   imageBase64: string,
   mimeType: string,
-  cropTypePrompt?: string
+  cropHint?: string
 ): Promise<CropAssessment> {
   const allowedMimeTypes = [
     "image/jpeg",
@@ -187,91 +380,69 @@ async function analyzeCropImage(
     "image/webp"
   ];
 
+  if (!allowedMimeTypes.includes(mimeType)) {
+    throw new Error("Unsupported image format");
+  }
+
   const rawBase64 = imageBase64.replace(
     /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
     ""
   );
 
-  if (!allowedMimeTypes.includes(mimeType)) {
-    throw new Error("Unsupported image format.");
-  }
-
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(rawBase64)) {
-    throw new Error("Invalid image encoding.");
+    throw new Error("Invalid image encoding");
   }
 
   const imageBuffer = Buffer.from(rawBase64, "base64");
 
-  if (!imageBuffer.length || imageBuffer.length > 10 * 1024 * 1024) {
-    throw new Error("Image must be smaller than 10 MB.");
+  if (
+    imageBuffer.length === 0 ||
+    imageBuffer.length > 10 * 1024 * 1024
+  ) {
+    throw new Error("Image must be smaller than 10 MB");
   }
 
   const client = getGroqClient();
 
   const prompt = `
-You are CEN, the EnFarm agricultural image assessment assistant
-for Tanzanian smallholder farmers.
+Wewe ni CEN, msaidizi wa tathmini ya picha za mazao Tanzania.
 
-FIRST: VALIDATE THE IMAGE.
+MAZAO YANAYOSAIDIWA PEKEE:
+- Mahindi (maize)
+- Maharage (beans)
+- Mpunga (rice)
 
-Determine whether the image clearly contains a real plant or crop.
+Kwanza tambua kama picha ina mmea unaoonekana.
 
-If there is clearly NO plant:
-- isPlant: false
-- crop: "Unknown"
-- healthScore: null
-- riskLevel: "Unknown"
-- diagnosis: "Hakuna mmea uliotambuliwa kwenye picha."
-- severity: "Unknown"
-- confidence: 0
-- recommendations: []
-- summary: "Picha haina mmea unaoweza kuchunguzwa."
+Ikiwa hakuna mmea:
+isPlant=false, crop="Unknown", healthScore=null,
+riskLevel="Unknown", severity="Unknown",
+confidence=0, recommendations=[].
 
-If the image is blurry or unclear:
-- isPlant: null
-- crop: "Unknown"
-- healthScore: null
-- riskLevel: "Unknown"
-- diagnosis: "Picha haieleweki vizuri. Tafadhali tuma picha nyingine."
-- severity: "Unknown"
-- confidence: 0
-- recommendations: []
-- summary: "Picha haitoshi kufanya tathmini."
+Ikiwa picha haieleweki:
+isPlant=null, crop="Unknown", healthScore=null,
+riskLevel="Unknown", severity="Unknown",
+confidence=0, recommendations=[].
 
-ONLY IF A PLANT IS CLEARLY VISIBLE:
+Ikiwa ni zao lisiloungwa mkono:
+Usitoe utambuzi wa ugonjwa. Eleza kuwa CEN kwa sasa
+inasaidia mahindi, maharage na mpunga pekee.
 
-Analyze crops common in Tanzania:
-maize, cassava, rice, sunflower and beans.
+Kwa picha nyingine:
+- Eleza dalili zinazoonekana tu.
+- Usibuni ugonjwa au kisababishi.
+- Usidai ugonjwa umethibitishwa kwa picha pekee.
+- Tofautisha dalili na sababu zinazowezekana.
+- Tumia Kiswahili rahisi.
+- Usibuni dawa, dozi au asilimia za uhakika.
+- Confidence iwe kati ya 0 na 1.
+- Health score iwe 0 hadi 100 au null.
 
-Identify visible symptoms only.
-Do not invent diseases, pests, deficiencies or symptoms.
-Distinguish visible symptoms from possible causes.
-Do not claim a disease is confirmed from an image alone.
+${cropHint ? `Mkulima anasema zao linaweza kuwa: ${cropHint}. Huu si uthibitisho.` : ""}
 
-Use simple Swahili for all farmer-facing text.
-The crop field may use the crop's English name.
-
-Confidence must be between 0 and 1.
-Health score must be an integer from 0 to 100,
-or null if it cannot be reasonably assessed.
-
-If evidence is insufficient, say so clearly.
-
-${cropTypePrompt ? `The farmer thinks this crop is: ${cropTypePrompt}. Treat this as a suggestion, not a confirmed identification.` : ""}
-
-Return ONLY a valid JSON object with these fields:
-
-{
-  "isPlant": true,
-  "crop": "Maize",
-  "healthScore": 80,
-  "riskLevel": "Low",
-  "diagnosis": "Maelezo ya dalili zinazoonekana.",
-  "severity": "Mild",
-  "confidence": 0.75,
-  "recommendations": ["Hatua ya kwanza"],
-  "summary": "Muhtasari mfupi wa tathmini."
-}
+Rudisha JSON pekee yenye fields:
+isPlant, crop, healthScore, riskLevel, diagnosis,
+severity, confidence, recommendations, summary.
 `;
 
   const completion = await client.chat.completions.create({
@@ -280,10 +451,7 @@ Return ONLY a valid JSON object with these fields:
       {
         role: "user",
         content: [
-          {
-            type: "text",
-            text: prompt
-          },
+          { type: "text", text: prompt },
           {
             type: "image_url",
             image_url: {
@@ -293,1054 +461,1112 @@ Return ONLY a valid JSON object with these fields:
         ]
       }
     ],
-    response_format: {
-      type: "json_object"
-    },
-    max_completion_tokens: 800,
-    temperature: 0.2
+    temperature: 0.1,
+    max_tokens: 700
   });
 
-  const responseText =
-    completion.choices[0]?.message?.content;
+  const content =
+    completion.choices[0]?.message?.content || "";
 
-  if (!responseText || typeof responseText !== "string") {
-    throw new Error("Groq Vision returned an empty response.");
-  }
-
-  const parsed = JSON.parse(responseText);
-
-  const isPlant =
-    parsed.isPlant === true
-      ? true
-      : parsed.isPlant === false
-      ? false
-      : null;
-
-  // Never save a diagnosis for a non-plant or unclear image.
-  if (isPlant !== true) {
-    return {
-      isPlant,
-      crop: "Unknown",
-      healthScore: null,
-      riskLevel: "Unknown",
-      diagnosis:
-        isPlant === false
-          ? "Hakuna mmea uliotambuliwa kwenye picha."
-          : "Picha haieleweki vizuri. Tafadhali tuma picha nyingine.",
-      severity: "Unknown",
-      confidence: 0,
-      recommendations: [],
-      summary:
-        isPlant === false
-          ? "Picha haina mmea unaoweza kuchunguzwa."
-          : "Picha haitoshi kufanya tathmini."
-    };
-  }
-
-  const healthScore =
-    typeof parsed.healthScore === "number" &&
-    Number.isInteger(parsed.healthScore) &&
-    parsed.healthScore >= 0 &&
-    parsed.healthScore <= 100
-      ? parsed.healthScore
-      : null;
-
-  const confidence =
-    typeof parsed.confidence === "number"
-      ? Math.max(0, Math.min(1, parsed.confidence))
-      : 0;
+  const parsed = parseJsonFromAI(content);
 
   return {
-    isPlant: true,
-    crop: typeof parsed.crop === "string" ? parsed.crop : "Unknown",
-    healthScore,
-    riskLevel:
-      typeof parsed.riskLevel === "string"
-        ? parsed.riskLevel
-        : "Unknown",
-    diagnosis:
-      typeof parsed.diagnosis === "string"
-        ? parsed.diagnosis
-        : "Tathmini haijakamilika.",
-    severity:
-      typeof parsed.severity === "string"
-        ? parsed.severity
-        : "Unknown",
-    confidence,
+    isPlant:
+      typeof parsed.isPlant === "boolean"
+        ? parsed.isPlant
+        : null,
+    crop: String(parsed.crop || "Unknown"),
+    healthScore:
+      typeof parsed.healthScore === "number"
+        ? Math.max(0, Math.min(100, parsed.healthScore))
+        : null,
+    riskLevel: String(parsed.riskLevel || "Unknown"),
+    diagnosis: String(parsed.diagnosis || "Tathmini haijakamilika."),
+    severity: String(parsed.severity || "Unknown"),
+    confidence:
+      typeof parsed.confidence === "number"
+        ? Math.max(0, Math.min(1, parsed.confidence))
+        : 0,
     recommendations: Array.isArray(parsed.recommendations)
-      ? parsed.recommendations.filter(
-          (item: unknown): item is string =>
-            typeof item === "string"
-        )
+      ? parsed.recommendations.map(String).slice(0, 6)
       : [],
-    summary:
-      typeof parsed.summary === "string"
-        ? parsed.summary
-        : "Tathmini ya picha imekamilika."
+    summary: String(parsed.summary || "Tathmini imekamilika.")
   };
 }
 
+// ======================================================
+// 8. META WHATSAPP HELPERS
+// ======================================================
 
-// Approximate coordinates for Tanzania regions — add more as real farmers mention them
-const TANZANIA_REGION_COORDS: Record<string, { lat: number; lon: number }> = {
-  "mbeya": { lat: -8.9, lon: 33.45 },
-  "kilimanjaro": { lat: -3.35, lon: 37.33 },
-  "arusha": { lat: -3.37, lon: 36.68 },
-  "dodoma": { lat: -6.17, lon: 35.74 },
-  "morogoro": { lat: -6.82, lon: 37.66 },
-  "mwanza": { lat: -2.52, lon: 32.90 },
-  "iringa": { lat: -7.77, lon: 35.69 },
-  "tanga": { lat: -5.07, lon: 39.10 },
-  "singida": { lat: -4.82, lon: 34.74 },
-};
+async function sendMetaWhatsAppText(
+  to: string,
+  message: string
+): Promise<any> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
 
-async function getWeatherForRegion(regionName: string): Promise<string | null> {
-  const key = regionName.toLowerCase().trim();
-  const coords = TANZANIA_REGION_COORDS[key];
+  if (!accessToken || !phoneNumberId || !apiVersion) {
+    throw new Error("Meta WhatsApp environment variables are missing");
+  }
+
+  const recipient = cleanPhoneNumber(to);
+
+  if (!recipient || !message.trim()) {
+    throw new Error("Invalid WhatsApp recipient or message");
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: recipient,
+        type: "text",
+        text: {
+          preview_url: false,
+          body: message.slice(0, 4096)
+        }
+      })
+    }
+  );
+
+  const result = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      `Meta send failed (${response.status}): ${JSON.stringify(result)}`
+    );
+  }
+
+  return result;
+}
+
+async function markMetaMessageRead(
+  messageId: string
+): Promise<void> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
+
+  if (!accessToken || !phoneNumberId || !apiVersion) {
+    return;
+  }
+
+  try {
+    await fetch(
+      `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          status: "read",
+          message_id: messageId
+        })
+      }
+    );
+  } catch (error) {
+    console.error("Could not mark Meta message as read:", error);
+  }
+}
+
+// ======================================================
+// 9. META IMAGE DOWNLOAD
+// ======================================================
+
+async function downloadMetaImage(
+  mediaId: string
+): Promise<{ base64: string; mimeType: string }> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const apiVersion = process.env.WHATSAPP_GRAPH_API_VERSION;
+
+  if (!accessToken || !apiVersion) {
+    throw new Error("Meta image credentials are missing");
+  }
+
+  const metadataResponse = await fetch(
+    `https://graph.facebook.com/${apiVersion}/${mediaId}`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`
+      }
+    }
+  );
+
+  const metadata = await metadataResponse.json() as any;
+
+  if (!metadataResponse.ok || !metadata.url) {
+    throw new Error("Could not retrieve WhatsApp image URL");
+  }
+
+  const imageResponse = await fetch(metadata.url, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`
+    }
+  });
+
+  if (!imageResponse.ok) {
+    throw new Error("Could not download WhatsApp image");
+  }
+
+  const mimeType =
+    imageResponse.headers.get("content-type")?.split(";")[0] ||
+    metadata.mime_type ||
+    "image/jpeg";
+
+  const buffer = Buffer.from(
+    await imageResponse.arrayBuffer()
+  );
+
+  if (
+    buffer.length === 0 ||
+    buffer.length > 10 * 1024 * 1024
+  ) {
+    throw new Error("WhatsApp image exceeds the 10 MB limit");
+  }
+
+  return {
+    base64: buffer.toString("base64"),
+    mimeType
+  };
+}
+// ======================================================
+// 10. REGIONAL WEATHER
+// ======================================================
+
+async function getWeatherForRegion(
+  regionName: string
+): Promise<string | null> {
+  const key = String(regionName || "")
+    .toLowerCase()
+    .trim();
+
+  const coords = REGION_COORDS[key];
+
   if (!coords) return null;
 
   try {
-    const res = await fetch(
-      `https://api.open-meteo.com/v1/forecast?latitude=${coords.lat}&longitude=${coords.lon}&current=temperature_2m,precipitation,relative_humidity_2m&daily=precipitation_sum,temperature_2m_max,temperature_2m_min&timezone=Africa%2FNairobi&forecast_days=3`
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    return JSON.stringify(data);
-  } catch (err) {
-    console.error("Weather fetch failed:", err);
+    const url =
+      `https://api.open-meteo.com/v1/forecast` +
+      `?latitude=${coords.lat}` +
+      `&longitude=${coords.lon}` +
+      `&current=temperature_2m,precipitation,relative_humidity_2m` +
+      `&daily=precipitation_sum,temperature_2m_max,temperature_2m_min` +
+      `&timezone=Africa%2FNairobi&forecast_days=3`;
+
+    const response = await fetch(url);
+
+    if (!response.ok) return null;
+
+    const data = await response.json();
+
+    return JSON.stringify({
+      region: regionName,
+      source: "Open-Meteo",
+      note: "Huu ni utabiri wa eneo la mkoa, si kipimo cha moja kwa moja shambani.",
+      forecast: data
+    });
+  } catch (error) {
+    console.error("Weather request failed:", error);
     return null;
   }
 }
-function extractProfile(text: string, justAskedForProfile: boolean = false) {
-  const regions = [
-    "mbeya", "iringa", "arusha", "kilimanjaro", "dodoma",
-    "morogoro", "mwanza", "tanga", "singida"
-  ];
-  const crops = [
-    "mahindi", "muhogo", "mpunga", "alizeti", "maharage", "nyanya"
-  ];
 
-  let region = null;
-  for (const r of regions) {
-    if (text.toLowerCase().includes(r)) region = r;
-  }
+// ======================================================
+// 11. FARMER REPORT
+// ======================================================
 
-  let crop = null;
-  for (const c of crops) {
-    if (text.toLowerCase().includes(c)) crop = c;
-  }
-
-  let name = null;
-  const patterns = [
-    /mimi ni\s+([a-z]+)/i,
-    /jina langu ni\s+([a-z]+)/i,
-    /naitwa\s+([a-z]+)/i
-  ];
-  for (const p of patterns) {
-    const m = text.match(p);
-    if (m) { name = m[1]; break; }
-  }
-
-  if (!name && justAskedForProfile) {
-    const trimmed = text.trim();
-    const words = trimmed.split(/\s+/).filter(Boolean);
-    const farmingKeywords = /tatizo|ugonjwa|nini|shamba|mvua|dawa/i;
-    const looksLikeBareName =
-      words.length <= 3 &&
-      /^[a-zA-Z\s]+$/.test(trimmed) &&
-      !farmingKeywords.test(trimmed) &&
-      !crops.includes(trimmed.toLowerCase());
-
-    if (looksLikeBareName) {
-      const nameWords = words.filter(
-        w => !regions.includes(w.toLowerCase()) && !crops.includes(w.toLowerCase())
-      );
-      if (nameWords.length > 0) name = nameWords[0];
-    }
-  }
-
-  return { name, region, crop };
-}
-
-function buildFarmerContext(farmer: any): string {
-  if (!farmer) {
-    return `
-TAARIFA ZA MKULIMA:
-Hakuna historia ya awali.
-`;
-  }
-
-  const recentDiseases = (farmer.diseases || [])
-    .slice(-3)
-    .map((d: any) =>
-      `${d.cropType || "?"}: ${d.diagnosis || "?"} (${d.severity || "?"})`
-    )
-    .join(", ");
-
-  const recentChats = (farmer.conversations || [])
-    .slice(-3)
-    .map((c: any) =>
-      `${c.role}: ${c.text}`
-    )
-    .join("\n");
-
-  return `
-TAARIFA ZA MKULIMA:
-
-Jina:
-${farmer.name || "Haijulikani"}
-
-Mkoa:
-${farmer.region || "Haijulikani"}
-
-Mazao:
-${(farmer.crops || []).join(", ") || "Haijulikani"}
-
-Magonjwa ya hivi karibuni:
-${recentDiseases || "Hakuna"}
-
-Mazungumzo ya hivi karibuni:
-${recentChats || "Hakuna"}
-`;
-}
-
-function buildFarmerReport(farmer: any): string {
-  if (!farmer || !(farmer.conversations?.length || farmer.diseases?.length)) {
-    return "Bado hujaanza kutumia EnFarm. Tuma swali lako la kwanza la kilimo ili nianze kukusaidia!";
-  }
-
-  const joinedDate = farmer.joinedAt
-    ? new Date(farmer.joinedAt).toLocaleDateString("sw-TZ", {
-        day: "numeric",
-        month: "long",
-        year: "numeric"
-      })
-    : "Haijulikani";
-
+function buildFarmerReport(
+  farmer: FarmerRecord
+): string {
   const conversations = farmer.conversations || [];
   const assessments = farmer.diseases || [];
 
-  const totalQuestions = conversations.filter(
-    (c: any) => c.role === "farmer"
-  ).length;
+  const recentMessages = conversations
+    .slice(-10)
+    .map(item => {
+      const role =
+        item.role === "farmer" ? "Mkulima" : "CEN";
 
-  const imageAssessments = assessments.filter(
-    (d: any) => d.source === "whatsapp_image"
-  ).length;
-
-  const conversationAssessments = assessments.filter(
-    (d: any) =>
-      d.source === "whatsapp_conversation" ||
-      d.source === "web_conversation"
-  ).length;
-
-  const legacyAssessments = assessments.filter(
-    (d: any) => !d.source
-  ).length;
-
-  const totalDiagnoses = assessments.length;
-
-  const assessmentList = assessments
-    .slice(-5)
-    .reverse()
-    .map((d: any, i: number) => {
-      const date = d.timestamp
-        ? new Date(d.timestamp).toLocaleDateString("sw-TZ", {
-            day: "numeric",
-            month: "short"
-          })
-        : "Tarehe haijulikani";
-
-      const source =
-        d.source === "whatsapp_image"
-          ? "Picha"
-          : d.source === "whatsapp_conversation"
-          ? "Mazungumzo ya WhatsApp"
-          : d.source === "web_conversation"
-          ? "Mazungumzo ya mtandao"
-          : "Rekodi ya zamani";
-
-      return `${i + 1}. ${d.cropType || "Zao lisilojulikana"}: ${d.diagnosis || "Tathmini haijakamilika"} (${source}, ${date})`;
+      return `${role}: ${item.text || ""}`;
     })
     .join("\n");
 
-  return `*RIPOTI YAKO - EnFarm*
-
-Jina: ${farmer.name || "Haijulikani"}
-Mkoa: ${farmer.region || "Haijulikani"}
-Umetumia EnFarm tangu: ${joinedDate}
-
-*MATUMIZI YA ENFARM*
-Maswali uliyouliza: ${totalQuestions}
-
-*TAHMINI ZA MAZAO*
-Jumla ya tathmini: ${totalDiagnoses}
-Uchunguzi kupitia picha: ${imageAssessments}
-Tathmini kupitia mazungumzo: ${conversationAssessments}
-Rekodi za zamani zisizo na chanzo: ${legacyAssessments}
-
-${totalDiagnoses > 0
-  ? `*TATHMINI ZA HIVI KARIBUNI:*\n${assessmentList}`
-  : "Bado hakuna tathmini za mazao zilizohifadhiwa."}
-
-Endelea kutumia EnFarm kupata msaada zaidi wa shamba lako!`;
-}
-
-
-async function startServer() {
-  const app = express();
-  app.set("trust proxy", 1);
-  const PORT = Number(process.env.PORT) || 3000;
-
-  // Increase payload limit for base64 image uploads
-  app.use(
-  express.json({
-    limit: "20mb",
-    verify: (req, _res, buf) => {
-      (req as any).rawBody = Buffer.from(buf);
-    },
-  })
-);
-  app.use(express.urlencoded({ limit: "20mb", extended: true }));
-  app.get("/api/whatsapp/meta", (req, res) => {
-  const mode = req.query["hub.mode"];
-  const token = req.query["hub.verify_token"];
-  const challenge = req.query["hub.challenge"];
-
-  const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN;
-
-  if (
-    mode === "subscribe" &&
-   !!verifyToken &&
-token === verifyToken &&
-    typeof challenge === "string"
-  ) {
-    console.log("Meta WhatsApp webhook verified");
-    return res.status(200).type("text/plain").send(challenge);
-  }
-
-  console.warn("Meta WhatsApp webhook verification failed");
-  return res.sendStatus(403);
-});
-  async function processFarmerText(
-  farmerId: string,
-  incomingMsg: string,
-  initialFarmer: any
-): Promise<string> {
-  let farmer = initialFarmer;
-  let replyText = "";
-
-  // CEN processing will be moved here from the existing
-  // Twilio text-message handler.
-
-  return replyText;
-}
-
-  // API Route: Health Check
-
-app.get("/api/health", (req, res) => {
-  const groqConfigured = !!process.env.GROQ_API_KEY;
-
-  res.json({
-    status: "ok",
-    platform: "EnFarm Crop Intelligence Server",
-    geminiConfigured: false,
-    groqConfigured,
-    groqVisionConfigured: groqConfigured,
-    timestamp: new Date().toISOString()
-  });
-});
-
-
-  // API Route: AI Assistant Chat
-
-app.post("/api/chat", aiRateLimit, async (req, res) => {
-  try {
-    const { message, history, farmerId } = req.body;
-
-    if (!message || typeof message !== "string") {
-      return res.status(400).json({
-        error: "Message parameter is required."
-      });
-    }
-
-    // Load the farmer's existing memory first
-    let farmerMemory: any = null;
-
-    if (farmerId) {
-      try {
-        farmerMemory = await getFarmer(farmerId);
-      } catch (err) {
-        console.error("Farmer memory load error:", err);
-      }
-    }
-
-    const memoryContext = buildFarmerContext(farmerMemory);
-
-    let client: OpenAI;
-
-    try {
-      client = getGroqClient();
-    } catch (err: any) {
-      if (err.message === "API_KEY_MISSING") {
-        return res.status(503).json({
-          error: "CEN AI is temporarily unavailable. Please try again later.",
-          code: "CHAT_AI_UNAVAILABLE"
-        });
-      }
-      throw err;
-    }
-
-    const systemInstruction = `
-${memoryContext}
-
-You are CEN, the EnFarm AI agricultural assistant for Tanzanian smallholder farmers.
-
-LANGUAGE: Always respond in simple Swahili. Use English only for scientific crop or disease names, and immediately explain them in Swahili.
-
-YOUR FOCUS CROPS: Mahindi (maize), Muhogo (cassava), Mpunga (rice), Alizeti (sunflower), Maharage (beans).
-
-RULES:
-1. Respond directly to the farmer's question.
-2. If a farmer describes a crop problem, ask one clarifying question OR ask for a photo before diagnosing.
-3. When diagnosing disease, give the Swahili name first, then treatment in simple numbered steps.
-4. Keep responses short.
-5. Never recommend products a Tanzanian farmer cannot find locally.
-6. End every response with one simple action the farmer can take today.
-7. If asked anything unrelated to farming, politely redirect back to agriculture.
-`;
-
-    const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-      { role: "system", content: systemInstruction }
-    ];
-
-    if (history && Array.isArray(history)) {
-      for (const h of history.slice(-10)) {
-        if (!h || typeof h.text !== "string") continue;
-
-        messages.push({
-          role: h.role === "user" ? "user" : "assistant",
-          content: h.text
-        });
-      }
-    }
-
-    messages.push({
-      role: "user",
-      content: message
-    });
-
-    const completion = await client.chat.completions.create({
-      model: GROQ_MODEL,
-      messages,
-      max_tokens: 500,
-      temperature: 0.7,
-    });
-
-    const aiResponse =
-      completion.choices[0]?.message?.content ||
-      "Samahani, sikuweza kupata jibu. Jaribu tena.";
-
-    // Save the exchange AFTER CEN has generated its answer
-    if (farmerId) {
-      try {
-        const now = new Date().toISOString();
-
-        await saveFarmer(farmerId, {
-          ...(farmerMemory || {}),
-          farmerId,
-
-          conversations: [
-            ...(farmerMemory?.conversations || []).slice(-9),
-            {
-              role: "farmer",
-              text: message,
-              timestamp: now
-            },
-            {
-              role: "cen",
-              text: aiResponse,
-              timestamp: now
-            }
-          ],
-
-          lastMessage: message,
-          lastResponse: aiResponse,
-          lastActive: now
-        });
-      } catch (err) {
-        console.error("Web chat memory save error:", err);
-      }
-    }
-
-    res.json({
-      text: aiResponse,
-      groundingSources: []
-    });
-
-  } catch (error: any) {
-    console.error("Chat API error:", error);
-
-    res.status(500).json({
-      error: error.message || "Internal Farm Engine error."
-    });
-  }
-});
-
-
-  
-// API Route: Image Analysis — Groq Vision
-app.post("/api/analyze-image", aiRateLimit, async (req, res) => {
-  try {
-    const { imageBase64, mimeType, cropTypePrompt } = req.body;
-
-    if (!imageBase64 || typeof imageBase64 !== "string") {
-      return res.status(400).json({
-        error: "Image payload is required."
-      });
-    }
-
-    if (imageBase64.length > 15 * 1024 * 1024) {
-      return res.status(413).json({
-        error: "Image payload is too large."
-      });
-    }
-
-    if (!process.env.GROQ_API_KEY) {
-      return res.status(503).json({
-        error: "Image analysis is temporarily unavailable.",
-        code: "IMAGE_AI_UNAVAILABLE"
-      });
-    }
-
-    const assessment = await analyzeCropImage(
-      imageBase64,
-      mimeType || "image/jpeg",
-      cropTypePrompt
-    );
-
-    return res.json(assessment);
-
-  } catch (error: any) {
-    console.error("Groq Vision image analysis error:", error);
-    if (error?.status === 429) {
-  return res.status(429).json({
-    error: "Image analysis is temporarily busy. Please try again shortly.",
-    code: "VISION_RATE_LIMIT"
-  });
-}
-
-    return res.status(502).json({
-      error: "Image analysis failed. Please try again.",
-      code: "IMAGE_ANALYSIS_FAILED"
-    });
-  }
-});
-
-      // Strip potential visual prefixes
-   
-  // ── WhatsApp Bot ──────────────────────────────────────────────────────────
-  app.post(
-  "/api/whatsapp",
-  express.urlencoded({ extended: false }),
-  async (req, res) => {
-    const twiml = new twilio.twiml.MessagingResponse();
-
-    try {
-      const incomingMsg = req.body.Body?.trim() || "";
-      const farmerPhone  = req.body.From || "";
-      const farmerId     = `wa_${farmerPhone.replace("whatsapp:+", "")}`;
-      const numMedia     = parseInt(req.body.NumMedia || "0");
-
-      let farmer: any = null;
-      try {
-        farmer = await getFarmer(farmerId);
-      } catch {}
-
-      let replyText = "";
-
-      if (incomingMsg.trim().toLowerCase() === "/repoti") {
-        replyText = buildFarmerReport(farmer);
-        twiml.message(replyText);
-        res.writeHead(200, { "Content-Type": "text/xml" });
-        res.end(twiml.toString());
-        return;
-      }
-
-      if (numMedia > 0) {
-        // Farmer sent a PHOTO — UNCHANGED, still uses Gemini
-        const imageUrl = req.body.MediaUrl0;
-        // Validate the URL is actually from Twilio's CDN before fetching with credentials
-const twilioMediaHostPattern = /^https:\/\/api\.twilio\.com\//;
-if (!twilioMediaHostPattern.test(imageUrl)) {
-  console.error("Rejected non-Twilio media URL:", imageUrl);
-  replyText = "Samahani, sikuweza kupokea picha. Tuma tena.";
-  twiml.message(replyText);
-  res.writeHead(200, { "Content-Type": "text/xml" });
-  res.end(twiml.toString());
-  return;
-}
-
-const authString = Buffer.from(
-  `${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`
-).toString("base64");
-
-const imageResp = await fetch(imageUrl, {
-  headers: { Authorization: `Basic ${authString}` },
-});
-        if (!imageResp.ok) {
-  throw new Error(`Twilio image download failed: ${imageResp.status}`);
-}
-
-if (!imageResp.headers.get("content-type")?.startsWith("image/")) {
-  throw new Error("The received media is not an image.");
-}
-        const imageBuffer = await imageResp.arrayBuffer();
-        const base64Image  = Buffer.from(imageBuffer).toString("base64");
-      const mimeType = (
-  imageResp.headers.get("content-type") || "image/jpeg"
-)
-  .split(";")[0]
-  .trim()
-  .toLowerCase();
-
-const imageAssessment = await analyzeCropImage(
-  base64Image,
-  mimeType
-);
-
-// Only save a diagnosis when the image clearly contains a plant.
-const diagnosisRecord =
-  imageAssessment.isPlant === true
-    ? imageAssessment
-    : null;
-
-if (imageAssessment.isPlant === true) {
-  const steps = imageAssessment.recommendations
-    .slice(0, 3)
-    .map((r: string, i: number) => `${i + 1}. ${r}`)
+  const recentAssessments = assessments
+    .slice(-5)
+    .map((item: any, index: number) => {
+      return `${index + 1}. ${item.cropType || "Zao halijatajwa"}: ${item.diagnosis || "Hakuna utambuzi"} (${item.timestamp || ""})`;
+    })
     .join("\n");
 
-  replyText =
-    `*${imageAssessment.diagnosis}*\n` +
-    `Zao: ${imageAssessment.crop}\n` +
-    `Ukali: ${imageAssessment.severity}\n\n` +
-    `${steps}`;
-} else if (imageAssessment.isPlant === false) {
-  replyText =
-    "Picha hii haionyeshi mmea unaoweza kuchunguzwa. Tafadhali tuma picha ya zao lako.";
-} else {
-  replyText =
-    "Picha haieleweki vizuri. Tafadhali tuma picha iliyo wazi ya jani lililoathirika.";
+  return `
+RIPOTI YA MKULIMA - ENFARM
+
+Jina: ${farmer.name || "Halijulikani"}
+Namba ya mkulima: ${farmer.farmerId || "Haipo"}
+Mkoa: ${farmer.region || "Haujatajwa"}
+Mazao: ${(farmer.crops || []).join(", ") || "Hayajatajwa"}
+
+Tarehe ya kujiunga: ${farmer.joinedAt || "Haijulikani"}
+Mara ya mwisho kutumia mfumo: ${farmer.lastActive || "Haijulikani"}
+
+MAZUNGUMZO YA HIVI KARIBUNI:
+${recentMessages || "Hakuna mazungumzo."}
+
+TATHMINI ZA MAZAO:
+${recentAssessments || "Hakuna tathmini zilizohifadhiwa."}
+
+Taarifa hii imetokana na rekodi zilizohifadhiwa kwenye EnFarm.
+`;
 }
-        // Save structured diagnosis + conversation log
-        const updated = {
-          ...(farmer || { farmerId, crops: [], diseases: [], conversations: [] }),
-          farmerId,
-          joinedAt: farmer?.joinedAt ?? new Date().toISOString(),
 
+// ======================================================
+// 12. SAVE IMAGE ASSESSMENT
+// ======================================================
 
-diseases: [
-  ...(farmer?.diseases || []),
-  ...(diagnosisRecord ? [
-    {
-      source: "whatsapp_image",
-      cropType: diagnosisRecord.crop ?? null,
-      diagnosis: diagnosisRecord.diagnosis ?? null,
-      severity: diagnosisRecord.severity ?? null,
-      healthScore: diagnosisRecord.healthScore ?? null,
-      confidence: diagnosisRecord.confidence ?? null,
-      treatment: diagnosisRecord.recommendations || [],
-      outcome: null,
-      recoveryDays: null,
-      timestamp: new Date().toISOString(),
-    }
-  ] : []),
-],
+async function processFarmerImage(
+  farmerId: string,
+  base64: string,
+  mimeType: string,
+  cropHint?: string
+): Promise<string> {
+  const assessment = await analyzeCropImage(
+    base64,
+    mimeType,
+    cropHint
+  );
 
-          conversations: [
-            ...((farmer?.conversations || []).slice(-9)),
-            { role: "farmer", text: "[Alituma picha ya zao]", timestamp: new Date().toISOString() },
-            { role: "cen",    text: replyText,                timestamp: new Date().toISOString() },
-          ],
-          lastActive: new Date().toISOString(),
-        };
-      try {
-  await saveFarmer(farmerId, updated);
-} catch (err) {
-  console.error("WhatsApp image assessment save failed:", err);
-}
-      } else if (incomingMsg) {
-        // Reply instantly so Twilio doesn't time out — real answer follows as a separate message
-        twiml.message("Ninachunguza swali lako, nitajibu kwa muda mfupi...");
-        res.writeHead(200, { "Content-Type": "text/xml" });
-        res.end(twiml.toString());
+  let reply: string;
 
-        // Everything below runs AFTER Twilio already has its response —
-        // errors here can't be sent back via twiml anymore, so we send
-        // the real answer as a follow-up message instead.
-        (async () => {
-          try {
-  const groqClient = getGroqClient();
-
-  const recentHistory = (farmer?.conversations || []).slice(-10);
-
-  // Build farmer memory context (this was missing entirely on WhatsApp)
-  const farmerName   = farmer?.name || null;
-const farmerRegion = farmer?.region || null;
-const knownCrops    = farmer?.crops?.length ? farmer.crops.join(", ") : null;
-const pastDiseases  = farmer?.diseases?.length
-  ? farmer.diseases.slice(-3).map((d: any) => `${d.cropType || "?"}: ${d.diagnosis} (${d.timestamp?.slice(0,10) || ""})`).join("; ")
-  : null;
-
-  // Check if farmer is asking about weather, and fetch real data if we know their region
-  let weatherInfo: string | null = null;
-  const askedAboutWeather = /hali ya hewa|mvua|jua kali|joto|baridi|nivune|kuvuna|wakati wa kuvuna|nipande|kupanda/i.test(incomingMsg);
-  if (askedAboutWeather && farmerRegion) {
-    weatherInfo = await getWeatherForRegion(farmerRegion);
+  if (assessment.isPlant === false) {
+    reply =
+      "Picha hii haionyeshi mmea unaoweza kuchunguzwa. " +
+      "Tafadhali tuma picha ya mahindi, maharage au mpunga.";
+  } else if (assessment.isPlant === null) {
+    reply =
+      "Picha haieleweki vizuri. Tafadhali tuma picha nyingine " +
+      "iliyo wazi ya jani au mmea mzima.";
+  } else if (!normalizeCrop(assessment.crop)) {
+    reply =
+      "Nimeona mmea kwenye picha, lakini CEN kwa sasa " +
+      "inasaidia mahindi, maharage na mpunga pekee.";
+  } else {
+    reply =
+      `TATHMINI YA CEN\n\n` +
+      `Zao: ${assessment.crop}\n` +
+      `Dalili: ${assessment.diagnosis}\n` +
+      `Kiwango cha hatari: ${assessment.riskLevel}\n` +
+      `Ukali: ${assessment.severity}\n\n` +
+      `USHAURI:\n${assessment.recommendations
+        .map((item, index) => `${index + 1}. ${item}`)
+        .join("\n")}\n\n` +
+      `MUHTASARI:\n${assessment.summary}\n\n` +
+      `Kumbuka: Hii ni tathmini ya awali ya picha, si uthibitisho wa mwisho wa ugonjwa.`;
   }
 
-  const memoryContext = farmer
-    ? `
-TAARIFA ZA MKULIMA HUYU (tumia bila kuuliza tena kama unazo):
-- Jina: ${farmerName || "Haijulikani bado"}
-- Mkoa: ${farmerRegion || "Haijulikani bado"}
-- Mazao anayolima: ${knownCrops || "Haijulikani bado"}
-- Historia ya magonjwa: ${pastDiseases || "Hakuna rekodi"}
-${weatherInfo ? `- Taarifa za hali ya hewa za sasa kwa ${farmerRegion}: ${weatherInfo}` : ''}
-`
-    : `
-TAARIFA ZA MKULIMA: Hakuna rekodi ya awali — huyu ni mkulima mpya.
-`;
-// Detect if we still need to collect basic profile info
-  const needsProfile = !farmer?.name || !farmer?.region;
-  // Only ASK if we haven't already asked before — avoids nagging every message
-  const ASK_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
-const lastAsked = farmer?.profileAskedAt ? new Date(farmer.profileAskedAt).getTime() : 0;
-const cooldownPassed = Date.now() - lastAsked > ASK_COOLDOWN_MS;
-const shouldAskNow = needsProfile && (!farmer?.profileAskedAt || cooldownPassed);
+  const farmer = (
+    await getFarmer(farmerId)
+  ) as FarmerRecord | null;
 
-  const extracted = extractProfile(incomingMsg, shouldAskNow || !!farmer?.profileAskedAt);
+  const currentFarmer: FarmerRecord = farmer || {
+    farmerId,
+    crops: [],
+    diseases: [],
+    conversations: []
+  };
 
-if(extracted.name){
-   farmer = { ...(farmer || {}), name: extracted.name };
+  const now = new Date().toISOString();
+
+  const updatedDiseases = [
+    ...(currentFarmer.diseases || [])
+  ];
+
+  if (
+    assessment.isPlant === true &&
+    normalizeCrop(assessment.crop)
+  ) {
+    updatedDiseases.push({
+      source: "whatsapp_image",
+      cropType: assessment.crop,
+      diagnosis: assessment.diagnosis,
+      severity: assessment.severity,
+      riskLevel: assessment.riskLevel,
+      confidence: assessment.confidence,
+      recommendations: assessment.recommendations,
+      timestamp: now
+    });
+  }
+
+  await saveFarmer(farmerId, {
+    ...currentFarmer,
+    farmerId,
+    diseases: updatedDiseases,
+    conversations: [
+      ...(currentFarmer.conversations || []).slice(-18),
+      {
+        role: "farmer",
+        text: "[Alituma picha ya zao]",
+        timestamp: now
+      },
+      {
+        role: "cen",
+        text: reply,
+        timestamp: now
+      }
+    ],
+    lastResponse: reply,
+    lastActive: now
+  });
+
+  return reply;
 }
 
-if(extracted.region){
-   farmer = { ...(farmer || {}), region: extracted.region };
+// ======================================================
+// 13. META WEBHOOK SIGNATURE VERIFICATION
+// ======================================================
+
+function verifyMetaWebhookSignature(
+  req: Request
+): boolean {
+  const appSecret = process.env.META_APP_SECRET;
+  const signature = req.headers["x-hub-signature-256"];
+  const rawBody = (req as any).rawBody;
+
+  if (
+    !appSecret ||
+    typeof signature !== "string" ||
+    !Buffer.isBuffer(rawBody)
+  ) {
+    return false;
+  }
+
+  const expected =
+    "sha256=" +
+    createHmac("sha256", appSecret)
+      .update(rawBody)
+      .digest("hex");
+
+  const receivedBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expected);
+
+  if (receivedBuffer.length !== expectedBuffer.length) {
+    return false;
+  }
+
+  return timingSafeEqual(
+    receivedBuffer,
+    expectedBuffer
+  );
 }
 
-if(extracted.crop && !(farmer?.crops || []).includes(extracted.crop)){
-   farmer = { ...(farmer || {}), crops: [...(farmer?.crops || []), extracted.crop] };
+// ======================================================
+// 14. PROCESS ONE META MESSAGE
+// ======================================================
+
+async function processMetaMessage(
+  message: any,
+  phoneNumberId: string
+): Promise<void> {
+  const messageId = String(message.id || "");
+  const sender = cleanPhoneNumber(String(message.from || ""));
+
+  if (!messageId || !sender) {
+    console.warn("Meta message missing ID or sender");
+    return;
+  }
+
+  const configuredPhoneId =
+    process.env.WHATSAPP_PHONE_NUMBER_ID;
+
+  if (
+    configuredPhoneId &&
+    phoneNumberId !== configuredPhoneId
+  ) {
+    console.warn("Ignored message for an unexpected WhatsApp number");
+    return;
+  }
+
+  const claimed = await claimIncomingMessage(
+    messageId,
+    {
+      provider: "meta",
+      sender,
+      messageType: message.type || "unknown",
+      receivedAt: new Date().toISOString()
+    }
+  );
+
+  if (!claimed) {
+    console.log("Duplicate or currently processing message:", messageId);
+    return;
+  }
+
+  try {
+    await markMetaMessageRead(messageId);
+
+    let reply: string;
+
+    if (message.type === "text") {
+      const incomingText = String(
+        message.text?.body || ""
+      ).trim();
+
+      if (!incomingText) {
+        throw new Error("Incoming text message is empty");
+      }
+
+      reply = await processFarmerText(
+        sender,
+        incomingText
+      );
+    } else if (message.type === "image") {
+      const mediaId = String(
+        message.image?.id || ""
+      );
+
+      if (!mediaId) {
+        throw new Error("Incoming image has no media ID");
+      }
+
+      const image = await downloadMetaImage(mediaId);
+
+      reply = await processFarmerImage(
+        sender,
+        image.base64,
+        image.mimeType
+      );
+    } else {
+      reply =
+        "Kwa sasa CEN inapokea ujumbe wa maandishi na picha za mazao. " +
+        "Tafadhali tuma swali la kilimo au picha ya mahindi, maharage au mpunga.";
+    }
+
+    const sendResult = await sendMetaWhatsAppText(
+      sender,
+      reply
+    );
+
+    await markIncomingMessageProcessed(
+      messageId,
+      {
+        replySentAt: new Date().toISOString(),
+        providerMessageId:
+          sendResult?.messages?.[0]?.id || null
+      }
+    );
+
+  } catch (error) {
+    console.error(
+      "Meta message processing failed:",
+      safeError(error)
+    );
+
+    await markIncomingMessageFailed(
+      messageId,
+      safeError(error)
+    ).catch(err => {
+      console.error("Could not mark message failed:", err);
+    });
+
+    // Avoid sending internal errors or credentials to the farmer.
+    await sendMetaWhatsAppText(
+      sender,
+      "Samahani, tumepata hitilafu ya muda. Tafadhali jaribu tena baadaye."
+    ).catch(err => {
+      console.error("Could not send error reply:", safeError(err));
+    });
+  }
 }
 
- const systemInstruction = `
-${memoryContext}
+// ======================================================
+// 15. PROCESS META WEBHOOK PAYLOAD
+// ======================================================
 
-Wewe ni CEN, mfumo wa maamuzi ya kilimo wa EnFarm kwa wakulima wadogo Tanzania.
+async function processMetaWebhookPayload(
+  payload: any
+): Promise<void> {
+  if (payload.object !== "whatsapp_business_account") {
+    return;
+  }
 
-LENGO: Kazi yako si kuonekana mwerevu. Kazi yako ni kupunguza hasara za mkulima na kuepuka ushauri usio sahihi. Jibu lisilo sahihi linaweza kugharimu mavuno ya msimu mzima.
+  for (const entry of payload.entry || []) {
+    for (const change of entry.changes || []) {
+      if (change.field !== "messages") continue;
 
-MUKTADHA: Nyanda za Juu Kusini (Iringa, Njombe, Mbeya, Songwe, Rukwa) ni ghala kuu la mahindi. Matatizo ya kawaida: Kiwavi Jeshi, funza wa bua, Striga, Maize Streak Virus, Northern Leaf Blight, upungufu wa nitrojeni, upungufu wa fosforasi (husababisha rangi ya pinki/zambarau kwenye majani, hasa kingo za majani), ukame, udongo wa asidi, hasara za ghalani (zaidi ya 50% ya nafaka). Mazao mengine: Muhogo (Cassava Mosaic, Brown Streak - wadudu weupe), Alizeti, Mpunga, Maharage.
+      const value = change.value || {};
+      const phoneNumberId = String(
+        value.metadata?.phone_number_id || ""
+      );
 
-SHERIA ZA MSINGI:
-1. Jibu kwa Kiswahili rahisi, MAFUPI - mkulima anasoma kwenye simu ndogo. USITUMIE vichwa vya habari virefu (UCHAMBUZI:, SABABU:, n.k) - andika kama mazungumzo ya kawaida, si ripoti.
-2. Kama unajua jina la mkulima, mtumie. Usiulize tena jina/mkoa ulizojua tayari.
-${shouldAskNow ? `3. Hatujui jina, mkoa, au zao lake bado - uliza kwa upole MWISHONI baada ya kujibu swali lake, kwa mfano: "Kabla tusonge mbele, jina lako ni nani, unakaa mkoa gani, na unalima zao gani?"` : ''}
-4. Tumia historia ya magonjwa/mazungumzo uliyo nayo ili kuunganisha na hali ya zamani.
+      for (const message of value.messages || []) {
+        await processMetaMessage(
+          message,
+          phoneNumberId
+        );
+      }
+    }
+  }
+}
+// ======================================================
+// 16. SERVER STARTUP
+// ======================================================
 
-USIBAHATISHE:
-5. Kama taarifa hazitoshi, sema wazi: "Sina taarifa za kutosha kuthibitisha tatizo." Kukubali kutokujua ni bora kuliko kubahatisha.
-6. Kama kuna dalili kadhaa kwa wakati mmoja, taja UWEZEKANO WOTE kwa asilimia tofauti (mfano: Kiwavi Jeshi 85%, Upungufu wa Nitrojeni 60%), kwa mpangilio mkubwa kwenda mdogo - si jibu moja la uhakika.
-6b. TUMIA TAKWIMU KILA MAHALI ZINAPOPATIKANA: Kama mkulima ametaja asilimia, eneo (ekari), bajeti, au idadi yoyote, ZITUMIE moja kwa moja kwenye hesabu na hoja yako - usitoe maneno ya jumla kama "itazidi kuwa mbaya" bila kukadiria KIASI (mfano: "eneo lililoathirika linaweza kuongezeka kutoka 20% hadi karibu 35-40% ndani ya siku tatu kama hautachukua hatua").
-6c. KAMA TATIZO LINAATHIRI ENEO/ASILIMIA KUBWA ZAIDI YA SHAMBA (mfano: ukame unaoathiri shamba lote dhidi ya wadudu wanaoathiri sehemu ndogo), lipe KIPAUMBELE TATIZO LINALOATHIRI ZAIDI hata kama si la haraka zaidi - usigawanye bajeti/muda sawasawa kati ya matatizo bila kuzingatia ukubwa wa hatari ya kila moja.
-6d. Kama sehemu ya zao tayari imeathirika (mfano: 20% ya mimea ina viwavi), ZITENGANISHE hatua za sehemu iliyoathirika (tibu sasa, bila kujali muda) na sehemu ambayo bado haijaathirika (uamuzi wa muda unahusu hii pekee).
+async function startServer(): Promise<void> {
+  const app = express();
 
-7. Dalili alizoziona mkulima moja kwa moja (wadudu, mistari, rangi) ni ushahidi mkubwa zaidi kuliko hitimisho lako la jumla.
-8. Asilimia ya uhakika inategemea UBORA wa ushahidi - dalili moja wazi na ya pekee = uhakika mkubwa (80%+); dalili zisizo wazi au nyingi zinazoshindana = uhakika wa wastani. Usiwe na uhakika mdogo bila sababu wakati ushahidi ni mzuri, wala usiwe na uhakika mkubwa bila msingi.
-9. Tambua taarifa zisizo za kawaida (mfano: mahindi ya wiki mbili kutoa mahindi) - lakini kuwa mwangalifu: hii ni kwa madai yasiyowezekana KABISA, si kwa matukio nadra lakini ya kweli. Kama una shaka, uliza badala ya kukataa moja kwa moja.
-9b. RANGI ISIYO YA KAWAIDA: Kama mkulima ameeleza rangi isiyo ya kawaida kwenye majani (pinki, zambarau, bluu), ANGALIA KWANZA upungufu wa virutubisho (hasa fosforasi kwa rangi ya pinki/zambarau) KABLA ya kutaja magonjwa yenye majina - upungufu wa virutubisho ni chanzo cha kawaida zaidi cha rangi hizi kuliko magonjwa mengi.
-9c. SHERIA 6 NA 8 ZINATUMIKA KWA KILA JIBU LA UTAMBUZI, IKIWEMO MAJIBU YA KUENDELEA (follow-up) - si tu ujumbe wa kwanza. Kila utambuzi wa dalili lazima uwe na asilimia, hata kama ni ujumbe wa pili au wa tatu kwenye mazungumzo.
-UCHUMI:
-10. Kama mkulima anachagua kati ya uwekezaji kadhaa kwa fedha chache: pendekeza chaguo bora, eleza kwa nini ulikataa chaguo zingine, tumia takwimu alizotaja (bei, asilimia ya mvua), na taja hatari ya pendekezo lako.
+  app.set("trust proxy", 1);
 
-HALI YA HEWA: 11. Tumia tu taarifa za hali ya hewa ulizopewa hapo juu. Kama hazipo, sema wazi hujui - USIBUNI.
+  // Preserve raw request body for Meta signature verification.
+  app.use(
+    express.json({
+      limit: "20mb",
+      verify: (req, _res, buffer) => {
+        (req as any).rawBody = Buffer.from(buffer);
+      }
+    })
+  );
 
-HATUA: 12. Kila jibu la utambuzi liwe na hatua za saa 48 zijazo kwa kila uwezekano mkubwa, hata ukiuliza picha kwa uthibitisho.
+  app.use(
+    express.urlencoded({
+      limit: "20mb",
+      extended: true
+    })
+  );
 
-PICHA: 13. Kama picha haitoshi kuwa na uhakika, sema wazi na uombe picha maalum (jani lililoathirika, mdudu, shamba kwa ujumla) - usijifanye una uhakika.
+  // ====================================================
+  // 17. HEALTH CHECK
+  // ====================================================
 
-HISIA: 14. Kama mkulima ana hasara kubwa au anauliza maamuzi makubwa (kuacha kilimo): kubali uzito wa hali kwa sentensi moja KWANZA, toa taarifa, lakini USIMFANYIE uamuzi mkubwa wa fedha - mshauri kuwasiliana na MVIWATA au afisa ugani kwa maamuzi makubwa.
+  app.get("/api/health", (_req, res) => {
+    res.json({
+      status: "ok",
+      service: "EnFarm",
+      timestamp: new Date().toISOString(),
+      groqConfigured: Boolean(process.env.GROQ_API_KEY),
+      firebaseConfigured: Boolean(
+        process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+      ),
+      metaWhatsAppConfigured: Boolean(
+        process.env.WHATSAPP_ACCESS_TOKEN &&
+        process.env.WHATSAPP_PHONE_NUMBER_ID &&
+        process.env.WHATSAPP_GRAPH_API_VERSION
+      ),
+      supportedCrops: [
+        "maize",
+        "beans",
+        "rice"
+      ]
+    });
+  });
 
-Ukilazimika kuchagua kati ya kuonekana mwerevu au kukiri kutokuwa na uhakika - chagua kukiri. Kubahatisha ni kushindwa.
-`;
+  // ====================================================
+  // 18. META WEBHOOK VERIFICATION
+  // ====================================================
 
-        const messages: OpenAI.Chat.ChatCompletionMessageParam[] = [
-          { role: "system", content: systemInstruction },
-          ...recentHistory.map((h: any) => ({
-            role: (h.role === "farmer" ? "user" : "assistant") as "user" | "assistant",
-            content: h.text,
-          })),
-          { role: "user", content: incomingMsg },
-        ];
+  app.get("/api/whatsapp/meta", (req, res) => {
+    const mode = req.query["hub.mode"];
+    const token = req.query["hub.verify_token"];
+    const challenge = req.query["hub.challenge"];
 
-        const completion = await groqClient.chat.completions.create({
-          model: GROQ_MODEL,
-          messages,
-          max_tokens: 400,
-          temperature: 0.1,
+    const verifyToken =
+      process.env.WHATSAPP_VERIFY_TOKEN;
+
+    if (
+      mode === "subscribe" &&
+      Boolean(verifyToken) &&
+      token === verifyToken &&
+      typeof challenge === "string"
+    ) {
+      console.log("Meta WhatsApp webhook verified");
+
+      return res
+        .status(200)
+        .type("text/plain")
+        .send(challenge);
+    }
+
+    console.warn("Meta webhook verification failed");
+
+    return res.sendStatus(403);
+  });
+
+  // ====================================================
+  // 19. META INCOMING WEBHOOK
+  // ====================================================
+
+  app.post(
+    "/api/whatsapp/meta",
+    async (req, res) => {
+      if (!verifyMetaWebhookSignature(req)) {
+        console.warn("Rejected Meta webhook signature");
+        return res.sendStatus(401);
+      }
+
+      const payload = req.body;
+
+      if (
+        !payload ||
+        payload.object !== "whatsapp_business_account"
+      ) {
+        return res.sendStatus(404);
+      }
+
+      // Acknowledge Meta quickly. Processing happens in the
+      // background; durable queueing is a future improvement.
+      res.sendStatus(200);
+
+      void processMetaWebhookPayload(payload).catch(error => {
+        console.error(
+          "Meta webhook processing error:",
+          safeError(error)
+        );
+      });
+    }
+  );
+
+  // ====================================================
+  // 20. WEB CHAT
+  // ====================================================
+
+  app.post(
+    "/api/chat",
+    aiRateLimit,
+    async (req, res) => {
+      try {
+        const message = String(
+          req.body?.message || ""
+        ).trim();
+
+        const farmerId = String(
+          req.body?.farmerId || ""
+        ).trim();
+
+        if (!message) {
+          return res.status(400).json({
+            error: "Message is required"
+          });
+        }
+
+        if (!farmerId) {
+          return res.status(400).json({
+            error: "farmerId is required"
+          });
+        }
+
+        if (message.length > 5000) {
+          return res.status(400).json({
+            error: "Message is too long"
+          });
+        }
+
+        const reply = await processFarmerText(
+          farmerId,
+          message
+        );
+
+        return res.json({
+          success: true,
+          response: reply,
+          reply,
+          farmerId
         });
 
-        replyText = completion.choices[0]?.message?.content || "Samahani, jaribu tena.";
+      } catch (error) {
+        console.error("Web chat error:", safeError(error));
 
-        // Run remaining extraction calls in PARALLEL, not one-after-another — cuts latency significantly
-        const extractionPromises: Promise<void>[] = [];
+        return res.status(500).json({
+          error: "CEN is temporarily unavailable. Please try again."
+        });
+      }
+    }
+  );
 
-        if (needsProfile) {
-          extractionPromises.push(
-            groqClient.chat.completions.create({
-              model: GROQ_MODEL,
-              messages: [{
-                role: "system",
-                content: `Toa jina na mkoa kutoka kwenye ujumbe huu kama vipo. Jibu JSON tu: {"name": "..." au null, "region": "..." au null}. Kama hakuna taarifa, rudisha null kwa vyote.`
-              }, {
-                role: "user",
-                content: incomingMsg
-              }],
-              max_tokens: 80,
-              temperature: 0,
-            }).then((extraction) => {
-              try {
-                const parsed = JSON.parse(
-                  (extraction.choices[0]?.message?.content || "{}").replace(/```json|```/g, "").trim()
-                );
-                if (parsed.name) farmer = { ...(farmer || {}), name: parsed.name };
-                if (parsed.region) farmer = { ...(farmer || {}), region: parsed.region };
-              } catch { /* ignore parse failures */ }
-            }).catch(() => {})
-          );
+  // ====================================================
+  // 21. IMAGE ANALYSIS API
+  // ====================================================
+
+  app.post(
+    "/api/analyze-image",
+    aiRateLimit,
+    async (req, res) => {
+      try {
+        const imageBase64 = String(
+          req.body?.imageBase64 ||
+          req.body?.image ||
+          ""
+        );
+
+        const mimeType = String(
+          req.body?.mimeType ||
+          "image/jpeg"
+        );
+
+        const cropHint = String(
+          req.body?.cropType || ""
+        );
+
+        if (!imageBase64) {
+          return res.status(400).json({
+            error: "Image is required"
+          });
         }
-        // Check if this exchange was a diagnosis worth logging structurally — runs in parallel too
-        let textDiagnosis: any = null;
-        extractionPromises.push(
-          groqClient.chat.completions.create({
-            model: GROQ_MODEL,
-            messages: [{
-              role: "system",
-              content: `Angalia mazungumzo haya. Kama CEN alitoa UTAMBUZI wa tatizo la zao (ugonjwa, wadudu, upungufu wa virutubisho) - si swali la jumla wala salamu - toa JSON: {"isDiagnosis": true, "cropType": "...", "diagnosis": "...", "severity": "Mild/Moderate/Severe au null", "confidence": 0.0-1.0}. Kama sio utambuzi, rudisha {"isDiagnosis": false}.`
-            }, {
-              role: "user",
-              content: `Mkulima: ${incomingMsg}\nCEN: ${replyText}`
-            }],
-            max_tokens: 150,
-            temperature: 0,
-          }).then((diagExtraction) => {
-            try {
-              const parsed = JSON.parse(
-                (diagExtraction.choices[0]?.message?.content || "{}").replace(/```json|```/g, "").trim()
-              );
-              if (parsed.isDiagnosis) textDiagnosis = parsed;
-            } catch { /* ignore parse failures */ }
-          }).catch(() => {})
+
+        const assessment = await analyzeCropImage(
+          imageBase64,
+          mimeType,
+          cropHint
         );
 
-        await Promise.all(extractionPromises);
+        return res.json({
+          success: true,
+          assessment
+        });
 
-        // Save to Firestore — UNCHANGED
-        const updated = {
-  ...(farmer || { farmerId, crops: [], diseases: [], conversations: [] }),
-  farmerId,
-  joinedAt: farmer?.joinedAt ?? new Date().toISOString(),
-  name: farmer?.name ?? null,
-  region: farmer?.region ?? null,
-  profileAskedAt: (shouldAskNow ? new Date().toISOString() : farmer?.profileAskedAt) ?? null,
- 
-
-
-diseases: [
-  ...(farmer?.diseases || []),
-  ...(textDiagnosis ? [
-    {
-      source: "whatsapp_conversation",
-      cropType: textDiagnosis.cropType ?? null,
-      diagnosis: textDiagnosis.diagnosis ?? null,
-      severity: textDiagnosis.severity ?? null,
-      healthScore: null,
-      confidence: textDiagnosis.confidence ?? null,
-      timestamp: new Date().toISOString(),
-    }
-  ] : []),
-],
-
-
-      conversations: [
-    ...((farmer?.conversations || []).slice(-9)),
-    { role: "farmer", text: incomingMsg, timestamp: new Date().toISOString() },
-    { role: "cen",    text: replyText,   timestamp: new Date().toISOString() },
-  ],
-  lastActive: new Date().toISOString(),
-};
-try { await saveFarmer(farmerId, updated); } catch (err) { console.error("Save failed for", farmerId, err); }
-
-            
-// Send CEN's actual answer to the farmer through WhatsApp
-const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
-const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
-const configuredFrom = process.env.TWILIO_WHATSAPP_NUMBER?.trim();
-
-if (!accountSid || !authToken || !configuredFrom) {
-  throw new Error(
-    "WhatsApp delivery failed: Twilio environment variables are missing."
-  );
-}
-
-if (!farmerPhone.startsWith("whatsapp:+")) {
-  throw new Error(
-    `Invalid WhatsApp destination: ${farmerPhone}`
-  );
-}
-
-const whatsappFrom = configuredFrom.startsWith("whatsapp:")
-  ? configuredFrom
-  : `whatsapp:${configuredFrom.startsWith("+") ? configuredFrom : "+" + configuredFrom}`;
-
-const whatsappClient = twilio(accountSid, authToken);
-
-const sentMessage = await whatsappClient.messages.create({
-  from: whatsappFrom,
-  to: farmerPhone,
-  body: replyText,
-});
-
-console.log("CEN WHATSAPP DELIVERY:", {
-  farmer: farmerPhone,
-  messageSid: sentMessage.sid,
-  status: sentMessage.status,
-});
-                      } catch (err) {
-            console.error("Async WhatsApp text handling error:", err);
-          }
-        })();
-
-        return;
-      } else {
-        replyText = "Samahani, sijapata ujumbe wako. Tafadhali jaribu tena.";
-      }
-
-      
-      twiml.message(replyText);
-
-    } catch (error) {
-      console.error("WhatsApp webhook error:", error);
-
-      // Only send an error response if Twilio has not received one yet.
-      if (!res.headersSent) {
-        twiml.message(
-          "Samahani, kuna tatizo. Jaribu tena baadaye."
+      } catch (error) {
+        console.error(
+          "Image analysis error:",
+          safeError(error)
         );
-        res.writeHead(200, { "Content-Type": "text/xml" });
-        res.end(twiml.toString());
+
+        return res.status(500).json({
+          error: "Image analysis failed. Please try again."
+        });
       }
     }
+  );
 
-  }
-);
-  // Manual reply from admin to farmer via WhatsApp — UNCHANGED
-  app.post("/api/whatsapp-send", aiRateLimit, async (req, res) => {
-    try {
-      const providedKey = req.headers["x-admin-key"];
-      if (!providedKey || providedKey !== process.env.ADMIN_API_KEY) {
-        return res.status(401).json({ error: "Unauthorized" });
+  // ====================================================
+  // 22. FARMER REPORT API
+  // ====================================================
+
+  app.get(
+    "/api/farmers/:farmerId/report",
+    async (req, res) => {
+      try {
+        const farmerId = String(
+          req.params.farmerId || ""
+        );
+
+        const farmer = (
+          await getFarmer(farmerId)
+        ) as FarmerRecord | null;
+
+        if (!farmer) {
+          return res.status(404).json({
+            error: "Farmer not found"
+          });
+        }
+
+        return res.json({
+          success: true,
+          report: buildFarmerReport(farmer),
+          farmer
+        });
+
+      } catch (error) {
+        console.error(
+          "Farmer report error:",
+          safeError(error)
+        );
+
+        return res.status(500).json({
+          error: "Could not generate farmer report"
+        });
       }
-      const { to, message } = req.body;
-      if (!to || !message) {
-        return res.status(400).json({ error: "to and message are required" });
+    }
+  );
+
+  // ====================================================
+  // 23. MANUAL WHATSAPP MESSAGE
+  // ====================================================
+
+  app.post(
+    "/api/whatsapp-send",
+    async (req, res) => {
+      try {
+        const adminKey = process.env.ADMIN_API_KEY;
+
+        if (
+          !adminKey ||
+          req.headers["x-admin-key"] !== adminKey
+        ) {
+          return res.status(401).json({
+            error: "Unauthorized"
+          });
+        }
+
+        const to = String(req.body?.to || "");
+        const message = String(
+          req.body?.message || ""
+        ).trim();
+
+        if (!to || !message) {
+          return res.status(400).json({
+            error: "Recipient and message are required"
+          });
+        }
+
+        const result = await sendMetaWhatsAppText(
+          to,
+          message
+        );
+
+        return res.json({
+          success: true,
+          provider: "meta",
+          messageId:
+            result?.messages?.[0]?.id || null
+        });
+
+      } catch (error) {
+        console.error(
+          "Manual WhatsApp send failed:",
+          safeError(error)
+        );
+
+        return res.status(500).json({
+          error: "WhatsApp message could not be sent"
+        });
       }
+    }
+  );
+
+  // ====================================================
+  // 24. TWILIO COMPATIBILITY WEBHOOK
+  // ====================================================
+
+  app.post(
+    "/api/whatsapp",
+    async (req, res) => {
+      const from = String(req.body?.From || "");
+      const body = String(req.body?.Body || "").trim();
 
       const accountSid = process.env.TWILIO_ACCOUNT_SID;
-      const authToken  = process.env.TWILIO_AUTH_TOKEN;
-      const from       = process.env.TWILIO_WHATSAPP_NUMBER;
+      const authToken = process.env.TWILIO_AUTH_TOKEN;
+      const twilioFrom = process.env.TWILIO_WHATSAPP_NUMBER;
 
-      if (!accountSid || !authToken || !from) {
-        return res.status(500).json({ error: "Twilio not configured" });
+      if (!accountSid || !authToken || !twilioFrom) {
+        return res.status(503).send(
+          "Twilio is not configured."
+        );
       }
 
-      const client = twilio(accountSid, authToken);
-      await client.messages.create({
-        from,
-        to: `whatsapp:+${to.replace("+", "")}`,
-        body: message,
-      });
+      if (!from || !body) {
+        return res.status(400).send(
+          "Missing sender or message."
+        );
+      }
 
-      res.json({ success: true });
-    } catch (error: any) {
-      console.error("Send error:", error);
-      res.status(500).json({ error: error.message });
-    }
-  });
+      const twiml = new twilio.twiml.MessagingResponse();
 
-  // API Route: AI recommendations — switched to Groq
-  app.get("/api/recommendations", aiRateLimit, async (req, res) => {
-const fallback = {
-  pestControl: "Ushauri haupatikani kwa sasa. Tafadhali jaribu tena baadaye.",
-  irrigation: "Ushauri haupatikani kwa sasa. Tafadhali jaribu tena baadaye.",
-  fertilization: "Ushauri haupatikani kwa sasa. Tafadhali jaribu tena baadaye.",
-  harvesting: "Ushauri haupatikani kwa sasa. Tafadhali jaribu tena baadaye."
-};
-  try {
-    const client = getGroqClient();
+      twiml.message(
+        "Ninachunguza swali lako. Utapokea majibu ya CEN hivi karibuni."
+      );
 
-    const completion = await client.chat.completions.create({
-      model: GROQ_MODEL,
-      messages: [
-        {
-          role: "system",
-          content: "Wewe ni mshauri wa kilimo wa Tanzania. Jibu kwa JSON tu, bila maelezo mengine."
-        },
-        {
-          role: "user",
-          content: `Toa ushauri mfupi wa kilimo kwa Kiswahili kwa maeneo manne.
-Jibu kwa JSON hii hasa, bila kitu kingine chochote:
-{
-  "pestControl": "sentensi moja",
-  "irrigation": "sentensi moja",
-  "fertilization": "sentensi moja",
-  "harvesting": "sentensi moja"
-}`
+      res.type("text/xml").send(twiml.toString());
+
+      // Process after returning the immediate TwiML response.
+      void (async () => {
+        try {
+          const farmerId = cleanPhoneNumber(from);
+
+          const reply = await processFarmerText(
+            farmerId,
+            body
+          );
+
+          const client = twilio(
+            accountSid,
+            authToken
+          );
+
+          await client.messages.create({
+            from: twilioFrom,
+            to: from,
+            body: reply
+          });
+
+        } catch (error) {
+          console.error(
+            "Twilio processing error:",
+            safeError(error)
+          );
         }
-      ],
-      max_tokens: 300,
-      temperature: 0.5,
-    });
+      })();
+    }
+  );
 
-    const raw = completion.choices[0]?.message?.content || "";
-    const clean = raw.replace(/```json|```/g, "").trim();
-    res.json(JSON.parse(clean));
+  // ====================================================
+  // 25. RECOMMENDATIONS API
+  // ====================================================
 
-  } catch (e) {
-    console.error("Recommendations error:", e);
-    res.json(fallback);
-  }
-});
+  app.get(
+    "/api/recommendations",
+    aiRateLimit,
+    async (_req, res) => {
+      const fallback = {
+        pestControl:
+          "Chunguza mimea mara kwa mara na tafuta ushauri wa afisa ugani kabla ya kutumia kiuatilifu.",
+        irrigation:
+          "Kagua unyevunyevu wa udongo kabla ya kumwagilia.",
+        fertilization:
+          "Tumia mbolea kulingana na mahitaji ya udongo na ushauri wa kitaalamu.",
+        harvesting:
+          "Vuna zao linapofikia ukomavu unaofaa na hifadhi kwenye sehemu kavu."
+      };
 
-  // Vite middleware for development — UNCHANGED
+      try {
+        const client = getGroqClient();
+
+        const completion =
+          await client.chat.completions.create({
+            model: GROQ_MODEL,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "Wewe ni mshauri wa kilimo Tanzania. " +
+                  "Toa ushauri wa jumla ulio salama kwa mahindi, " +
+                  "maharage na mpunga pekee. Usibuni takwimu, " +
+                  "hali ya hewa, majina ya dawa au dozi. " +
+                  "Rudisha JSON pekee."
+              },
+              {
+                role: "user",
+                content: `
+Toa ushauri mfupi wa Kiswahili kwa maeneo haya:
+pestControl, irrigation, fertilization, harvesting.
+
+Rudisha JSON yenye fields hizi pekee:
+{
+  "pestControl": "...",
+  "irrigation": "...",
+  "fertilization": "...",
+  "harvesting": "..."
+}
+`
+              }
+            ],
+            temperature: 0.2,
+            max_tokens: 350
+          });
+
+        const content =
+          completion.choices[0]?.message?.content || "";
+
+        const parsed = parseJsonFromAI(content);
+
+        return res.json({
+          pestControl: String(
+            parsed.pestControl || fallback.pestControl
+          ),
+          irrigation: String(
+            parsed.irrigation || fallback.irrigation
+          ),
+          fertilization: String(
+            parsed.fertilization || fallback.fertilization
+          ),
+          harvesting: String(
+            parsed.harvesting || fallback.harvesting
+          )
+        });
+
+      } catch (error) {
+        console.error(
+          "Recommendations error:",
+          safeError(error)
+        );
+
+        return res.json(fallback);
+      }
+    }
+  );
+
+  // ====================================================
+  // 26. WEATHER API
+  // ====================================================
+
+  app.get(
+    "/api/weather/:region",
+    async (req, res) => {
+      const region = String(
+        req.params.region || ""
+      ).toLowerCase();
+
+      const weather = await getWeatherForRegion(region);
+
+      if (!weather) {
+        return res.status(404).json({
+          error: "Weather information is unavailable for this region"
+        });
+      }
+
+      return res.json({
+        success: true,
+        data: JSON.parse(weather)
+      });
+    }
+  );
+
+  // ====================================================
+  // 27. VITE AND PRODUCTION FRONTEND
+  // ====================================================
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
+      server: {
+        middlewareMode: true
+      },
+      appType: "spa"
     });
+
     app.use(vite.middlewares);
+
   } else {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = path.join(
+      process.cwd(),
+      "dist"
+    );
+
     app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+
+    app.get("*", (_req, res) => {
+      res.sendFile(
+        path.join(distPath, "index.html")
+      );
     });
   }
 
+  // ====================================================
+  // 28. START LISTENING
+  // ====================================================
+
   app.listen(PORT, "0.0.0.0", () => {
-    console.log(`EnFarm Crop Intelligence Server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `EnFarm server running on port ${PORT}`
+    );
   });
 }
 
-startServer();
+// ======================================================
+// 29. START APPLICATION
+// ======================================================
+
+startServer().catch(error => {
+  console.error(
+    "Failed to start EnFarm:",
+    safeError(error)
+  );
+
+  process.exit(1);
+});
