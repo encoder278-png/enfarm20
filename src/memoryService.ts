@@ -1,206 +1,372 @@
 
-import { cert, getApp, getApps, initializeApp } from "firebase-admin/app";
 import {
+  cert,
+  getApps,
+  initializeApp,
+  type App
+} from "firebase-admin/app";
+
+import {
+  FieldValue,
   getFirestore,
-  Timestamp,
-  type Firestore,
+  type Firestore
 } from "firebase-admin/firestore";
 
-let dbInstance: Firestore | null = null;
+// ======================================================
+// 1. TYPES
+// ======================================================
 
-const MESSAGE_COLLECTION = "processedWhatsAppMessages";
-const PROCESSING_LEASE_MS = 5 * 60 * 1000;
+type FirestoreRecord = Record<string, any>;
 
-function getFirebase(): Firestore {
-  if (dbInstance) return dbInstance;
+type IncomingMessageMetadata = {
+  provider?: string;
+  sender?: string;
+  messageType?: string;
+  receivedAt?: string;
+  [key: string]: any;
+};
 
-  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+// ======================================================
+// 2. FIREBASE ADMIN INITIALIZATION
+// ======================================================
 
-  if (!serviceAccountJson) {
+let firebaseApp: App | null = null;
+let database: Firestore | null = null;
+
+function getDatabase(): Firestore {
+  if (database) {
+    return database;
+  }
+
+  const serviceAccountJSON =
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+  if (!serviceAccountJSON) {
     throw new Error(
-      "Missing FIREBASE_SERVICE_ACCOUNT_JSON environment variable."
+      "FIREBASE_SERVICE_ACCOUNT_JSON is not configured"
     );
   }
 
+  let serviceAccount: FirestoreRecord;
+
   try {
-    const serviceAccount = JSON.parse(serviceAccountJson);
-
-    const app =
-      getApps().length > 0
-        ? getApp()
-        : initializeApp({
-            credential: cert(serviceAccount),
-          });
-
-    dbInstance = process.env.FIREBASE_DATABASE_ID
-      ? getFirestore(app, process.env.FIREBASE_DATABASE_ID)
-      : getFirestore(app);
-
-    return dbInstance;
-  } catch (error) {
-    console.error("Firebase Admin initialization failed:", error);
-    throw new Error("Firebase Admin initialization failed.");
+    serviceAccount = JSON.parse(serviceAccountJSON);
+  } catch {
+    throw new Error(
+      "FIREBASE_SERVICE_ACCOUNT_JSON contains invalid JSON"
+    );
   }
-}
 
-function handleFirestoreError(
-  error: unknown,
-  operation: string,
-  documentPath: string
-): never {
-  const message =
-    error instanceof Error ? error.message : String(error);
+  if (
+    !serviceAccount.project_id ||
+    !serviceAccount.client_email ||
+    !serviceAccount.private_key
+  ) {
+    throw new Error(
+      "Firebase service account is missing required credentials"
+    );
+  }
 
-  console.error(
-    `Firestore Error [${operation}] at ${documentPath}:`,
-    message
+  // Environment variables sometimes store newlines as \n.
+  serviceAccount.private_key =
+    String(serviceAccount.private_key).replace(/\\n/g, "\n");
+
+  // Reuse an existing Firebase Admin app if available.
+  const existingApps = getApps();
+
+  if (existingApps.length > 0) {
+    firebaseApp = existingApps[0];
+  } else {
+    firebaseApp = initializeApp({
+      credential: cert(serviceAccount),
+      projectId: serviceAccount.project_id
+    });
+  }
+
+  // Use the configured database ID when supplied.
+  const databaseId =
+    process.env.FIREBASE_DATABASE_ID?.trim();
+
+  database = databaseId
+    ? getFirestore(firebaseApp, databaseId)
+    : getFirestore(firebaseApp);
+
+  console.log(
+    "EnFarm Firebase Admin connected successfully"
   );
 
-  throw error;
+  return database;
 }
 
-function getMessageDocumentId(messageId: string): string {
-  if (!messageId || !messageId.trim()) {
-    throw new Error("A valid WhatsApp message ID is required.");
+// ======================================================
+// 3. DOCUMENT ID VALIDATION
+// ======================================================
+
+function validateDocumentId(value: string): string {
+  const id = String(value || "").trim();
+
+  if (!id) {
+    throw new Error("Firestore document ID is required");
   }
 
-  return encodeURIComponent(messageId);
-}
-
-export async function getFarmer(farmerId: string): Promise<any> {
-  const documentPath = `farmers/${farmerId}`;
-
-  try {
-    const db = getFirebase();
-    const snapshot = await db.collection("farmers").doc(farmerId).get();
-
-    return snapshot.exists ? snapshot.data() : null;
-  } catch (error) {
-    handleFirestoreError(error, "GET", documentPath);
+  if (id.length > 512 || id.includes("/")) {
+    throw new Error("Invalid Firestore document ID");
   }
+
+  return id;
 }
+
+// ======================================================
+// 4. GET FARMER
+// ======================================================
+
+export async function getFarmer(
+  farmerId: string
+): Promise<FirestoreRecord | null> {
+  const id = validateDocumentId(farmerId);
+
+  const db = getDatabase();
+
+  const farmerRef = db
+    .collection("farmers")
+    .doc(id);
+
+  const snapshot = await farmerRef.get();
+
+  if (!snapshot.exists) {
+    return null;
+  }
+
+  return {
+    ...snapshot.data(),
+    farmerId: id
+  } as FirestoreRecord;
+}
+
+// ======================================================
+// 5. SAVE FARMER
+// ======================================================
 
 export async function saveFarmer(
   farmerId: string,
-  data: any
+  data: FirestoreRecord
 ): Promise<void> {
-  const documentPath = `farmers/${farmerId}`;
+  const id = validateDocumentId(farmerId);
 
-  try {
-    const db = getFirebase();
-
-    await db.collection("farmers").doc(farmerId).set(data, {
-      merge: true,
-    });
-  } catch (error) {
-    handleFirestoreError(error, "WRITE", documentPath);
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data)
+  ) {
+    throw new Error("Invalid farmer data");
   }
+
+  const db = getDatabase();
+
+  const farmerRef = db
+    .collection("farmers")
+    .doc(id);
+
+  await farmerRef.set(
+    {
+      ...data,
+      farmerId: id,
+      updatedAt: new Date().toISOString()
+    },
+    {
+      merge: true
+    }
+  );
 }
+
+// ======================================================
+// 6. CLAIM INCOMING WHATSAPP MESSAGE
+// ======================================================
 
 /**
- * Claims an incoming WhatsApp message.
+ * Prevents the same incoming WhatsApp message from
+ * being processed multiple times.
  *
- * Returns true when this process can handle the message.
- * Returns false when it has already been processed or another
- * active process currently holds the processing lease.
+ * Returns:
+ * true  = this server claimed the message.
+ * false = message was already processed or is being processed.
+ *
+ * Failed messages can be retried.
+ * Stale processing messages can be reclaimed after the lease.
  */
+
 export async function claimIncomingMessage(
-  messageId: string
+  messageId: string,
+  metadata: IncomingMessageMetadata = {}
 ): Promise<boolean> {
-  const documentId = getMessageDocumentId(messageId);
-  const documentPath = `${MESSAGE_COLLECTION}/${documentId}`;
+  const id = validateDocumentId(messageId);
 
-  try {
-    const db = getFirebase();
-    const messageRef = db.collection(MESSAGE_COLLECTION).doc(documentId);
+  const db = getDatabase();
 
-    return await db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(messageRef);
-      const now = Timestamp.now();
-      const nowMs = now.toMillis();
+  const messageRef = db
+    .collection("whatsappIncomingMessages")
+    .doc(id);
 
-      if (snapshot.exists) {
-        const existing = snapshot.data();
+  const now = Date.now();
+  const leaseDuration = 5 * 60 * 1000;
 
-        if (existing?.status === "processed") {
-          return false;
-        }
+  return db.runTransaction(async transaction => {
+    const snapshot = await transaction.get(messageRef);
 
-        if (existing?.status === "processing") {
-          const claimedAt = existing.claimedAt as Timestamp | undefined;
-          const claimedAtMs = claimedAt?.toMillis?.() ?? 0;
+    const current = snapshot.exists
+      ? snapshot.data()
+      : undefined;
 
-          if (nowMs - claimedAtMs < PROCESSING_LEASE_MS) {
-            return false;
-          }
-        }
-      }
+    // Never process a successfully completed message again.
+    if (current?.status === "processed") {
+      return false;
+    }
 
-      transaction.set(
-        messageRef,
-        {
-          messageId,
-          status: "processing",
-          claimedAt: now,
-          updatedAt: now,
-          attempts: (snapshot.data()?.attempts ?? 0) + 1,
-        },
-        { merge: true }
+    // Do not allow two active workers to process the same message.
+    if (current?.status === "processing") {
+      const existingLease = Number(
+        current.leaseUntilMs || 0
       );
 
-      return true;
-    });
-  } catch (error) {
-    handleFirestoreError(error, "CLAIM MESSAGE", documentPath);
-  }
+      if (existingLease > now) {
+        return false;
+      }
+    }
+
+    const attemptNumber =
+      Number(current?.attempts || 0) + 1;
+
+    transaction.set(
+      messageRef,
+      {
+        ...metadata,
+
+        messageId: id,
+
+        status: "processing",
+
+        attempts: attemptNumber,
+
+        createdAt:
+          current?.createdAt ||
+          new Date(now).toISOString(),
+
+        claimedAt:
+          new Date(now).toISOString(),
+
+        updatedAt:
+          new Date(now).toISOString(),
+
+        leaseUntilMs:
+          now + leaseDuration,
+
+        lastError: FieldValue.delete()
+      },
+      {
+        merge: true
+      }
+    );
+
+    return true;
+  });
 }
+
+// ======================================================
+// 7. MARK MESSAGE AS PROCESSED
+// ======================================================
+
+/**
+ * Call after CEN has processed the incoming message
+ * and the WhatsApp reply has been accepted by the provider.
+ */
 
 export async function markIncomingMessageProcessed(
-  messageId: string
+  messageId: string,
+  details: FirestoreRecord = {}
 ): Promise<void> {
-  const documentId = getMessageDocumentId(messageId);
-  const documentPath = `${MESSAGE_COLLECTION}/${documentId}`;
+  const id = validateDocumentId(messageId);
 
-  try {
-    const db = getFirebase();
+  const db = getDatabase();
 
-    await db.collection(MESSAGE_COLLECTION).doc(documentId).set(
-      {
-        messageId,
-        status: "processed",
-        processedAt: Timestamp.now(),
-        updatedAt: Timestamp.now(),
-      },
-      { merge: true }
-    );
-  } catch (error) {
-    handleFirestoreError(error, "MARK PROCESSED", documentPath);
-  }
+  const messageRef = db
+    .collection("whatsappIncomingMessages")
+    .doc(id);
+
+  await messageRef.set(
+    {
+      ...details,
+
+      messageId: id,
+
+      status: "processed",
+
+      processedAt:
+        new Date().toISOString(),
+
+      updatedAt:
+        new Date().toISOString(),
+
+      leaseUntilMs: 0,
+
+      lastError: FieldValue.delete()
+    },
+    {
+      merge: true
+    }
+  );
 }
+
+// ======================================================
+// 8. MARK MESSAGE AS FAILED
+// ======================================================
+
+/**
+ * Failed messages remain eligible for retry.
+ * Never store API tokens, credentials or private keys
+ * in the error field.
+ */
 
 export async function markIncomingMessageFailed(
   messageId: string,
-  reason?: string
+  errorMessage: string
 ): Promise<void> {
-  const documentId = getMessageDocumentId(messageId);
-  const documentPath = `${MESSAGE_COLLECTION}/${documentId}`;
+  const id = validateDocumentId(messageId);
 
-  try {
-    const db = getFirebase();
+  const db = getDatabase();
 
-    await db.collection(MESSAGE_COLLECTION).doc(documentId).set(
-      {
-        messageId,
-        status: "failed",
-        failureReason: reason
-          ? reason.slice(0, 1000)
-          : "Unknown processing error",
-        failedAt: Timestamp.now(),
-        updatedAt: Timestamp.now(),
-      },
-      { merge: true }
-    );
-  } catch (error) {
-    handleFirestoreError(error, "MARK FAILED", documentPath);
-  }
+  const messageRef = db
+    .collection("whatsappIncomingMessages")
+    .doc(id);
+
+  await messageRef.set(
+    {
+      messageId: id,
+
+      status: "failed",
+
+      failedAt:
+        new Date().toISOString(),
+
+      updatedAt:
+        new Date().toISOString(),
+
+      leaseUntilMs: 0,
+
+      lastError: String(errorMessage || "Unknown error")
+        .slice(0, 500)
+    },
+    {
+      merge: true
+    }
+  );
+}
+
+// ======================================================
+// 9. EXPORT STATUS
+// ======================================================
+
+export function isFirebaseConfigured(): boolean {
+  return Boolean(
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON
+  );
 }
