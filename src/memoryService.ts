@@ -1,98 +1,206 @@
-import { initializeApp, getApps, getApp, type FirebaseApp } from "firebase/app";
-import { getFirestore, doc, getDoc, setDoc, type Firestore } from "firebase/firestore";
-import fs from "fs";
-import path from "path";
 
-let appInstance: FirebaseApp | null = null;
+import { cert, getApp, getApps, initializeApp } from "firebase-admin/app";
+import {
+  getFirestore,
+  Timestamp,
+  type Firestore,
+} from "firebase-admin/firestore";
+
 let dbInstance: Firestore | null = null;
 
-// Lazy initializer for Firebase Firestore on the backend Node.js server
+const MESSAGE_COLLECTION = "processedWhatsAppMessages";
+const PROCESSING_LEASE_MS = 5 * 60 * 1000;
+
 function getFirebase(): Firestore {
-  if (dbInstance) {
-    return dbInstance;
+  if (dbInstance) return dbInstance;
+
+  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+
+  if (!serviceAccountJson) {
+    throw new Error(
+      "Missing FIREBASE_SERVICE_ACCOUNT_JSON environment variable."
+    );
   }
-
-  if (getApps().length > 0) {
-    const app = getApp();
-    dbInstance = getFirestore(app);
-    return dbInstance;
-  }
-
-  let firebaseConfig: any = {};
-
-  // Try to load from firebase-applet-config.json
-  try {
-    const configPath = path.join(process.cwd(), "firebase-applet-config.json");
-    if (fs.existsSync(configPath)) {
-      const rawData = fs.readFileSync(configPath, "utf8");
-      firebaseConfig = JSON.parse(rawData);
-    }
-  } catch (err) {
-    console.warn("Could not read firebase-applet-config.json, falling back to process.env:", err);
-  }
-
-  // Fallback to environment variables
-  firebaseConfig = {
-    apiKey: firebaseConfig.apiKey || process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || "",
-    authDomain: firebaseConfig.authDomain || process.env.VITE_FIREBASE_AUTH_DOMAIN || process.env.FIREBASE_AUTH_DOMAIN || "",
-    projectId: firebaseConfig.projectId || process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || "",
-    storageBucket: firebaseConfig.storageBucket || process.env.VITE_FIREBASE_STORAGE_BUCKET || process.env.FIREBASE_STORAGE_BUCKET || "",
-    messagingSenderId: firebaseConfig.messagingSenderId || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || process.env.FIREBASE_MESSAGING_SENDER_ID || "",
-    appId: firebaseConfig.appId || process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || "",
-    firestoreDatabaseId: firebaseConfig.firestoreDatabaseId || process.env.VITE_FIREBASE_DATABASE_ID || process.env.FIREBASE_DATABASE_ID || ""
-  };
 
   try {
-    appInstance = initializeApp(firebaseConfig);
-    dbInstance = getFirestore(appInstance, firebaseConfig.firestoreDatabaseId || undefined);
-  } catch (e) {
-    console.error("Failed to initialize Firebase Firestore:", e);
-    throw new Error("Firebase initialization failed");
-  }
+    const serviceAccount = JSON.parse(serviceAccountJson);
 
-  return dbInstance;
+    const app =
+      getApps().length > 0
+        ? getApp()
+        : initializeApp({
+            credential: cert(serviceAccount),
+          });
+
+    dbInstance = process.env.FIREBASE_DATABASE_ID
+      ? getFirestore(app, process.env.FIREBASE_DATABASE_ID)
+      : getFirestore(app);
+
+    return dbInstance;
+  } catch (error) {
+    console.error("Firebase Admin initialization failed:", error);
+    throw new Error("Firebase Admin initialization failed.");
+  }
 }
 
-// Simplified backend-appropriate error handling
-function handleFirestoreError(error: unknown, operation: string, path: string): never {
-  const errorMessage = error instanceof Error ? error.message : String(error);
-  console.error(`Firestore Error [${operation}] at ${path}:`, errorMessage);
+function handleFirestoreError(
+  error: unknown,
+  operation: string,
+  documentPath: string
+): never {
+  const message =
+    error instanceof Error ? error.message : String(error);
+
+  console.error(
+    `Firestore Error [${operation}] at ${documentPath}:`,
+    message
+  );
+
   throw error;
 }
 
-/**
- * Retrieves farmer data by ID from the "farmers" collection.
- * @param farmerId The unique ID of the farmer
- */
+function getMessageDocumentId(messageId: string): string {
+  if (!messageId || !messageId.trim()) {
+    throw new Error("A valid WhatsApp message ID is required.");
+  }
+
+  return encodeURIComponent(messageId);
+}
+
 export async function getFarmer(farmerId: string): Promise<any> {
-  const path = `farmers/${farmerId}`;
+  const documentPath = `farmers/${farmerId}`;
+
   try {
     const db = getFirebase();
-    const docRef = doc(db, "farmers", farmerId);
-    const docSnap = await getDoc(docRef);
-    if (docSnap.exists()) {
-      return docSnap.data();
-    }
-    return null;
+    const snapshot = await db.collection("farmers").doc(farmerId).get();
+
+    return snapshot.exists ? snapshot.data() : null;
   } catch (error) {
-    handleFirestoreError(error, "GET", path);
+    handleFirestoreError(error, "GET", documentPath);
+  }
+}
+
+export async function saveFarmer(
+  farmerId: string,
+  data: any
+): Promise<void> {
+  const documentPath = `farmers/${farmerId}`;
+
+  try {
+    const db = getFirebase();
+
+    await db.collection("farmers").doc(farmerId).set(data, {
+      merge: true,
+    });
+  } catch (error) {
+    handleFirestoreError(error, "WRITE", documentPath);
   }
 }
 
 /**
- * Saves farmer data by ID to the "farmers" collection.
- * @param farmerId The unique ID of the farmer
- * @param data The data object to save
+ * Claims an incoming WhatsApp message.
+ *
+ * Returns true when this process can handle the message.
+ * Returns false when it has already been processed or another
+ * active process currently holds the processing lease.
  */
-export async function saveFarmer(farmerId: string, data: any): Promise<void> {
-  const path = `farmers/${farmerId}`;
+export async function claimIncomingMessage(
+  messageId: string
+): Promise<boolean> {
+  const documentId = getMessageDocumentId(messageId);
+  const documentPath = `${MESSAGE_COLLECTION}/${documentId}`;
+
   try {
     const db = getFirebase();
-    const docRef = doc(db, "farmers", farmerId);
-    await setDoc(docRef, data, {
-  merge: true
-});
+    const messageRef = db.collection(MESSAGE_COLLECTION).doc(documentId);
+
+    return await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(messageRef);
+      const now = Timestamp.now();
+      const nowMs = now.toMillis();
+
+      if (snapshot.exists) {
+        const existing = snapshot.data();
+
+        if (existing?.status === "processed") {
+          return false;
+        }
+
+        if (existing?.status === "processing") {
+          const claimedAt = existing.claimedAt as Timestamp | undefined;
+          const claimedAtMs = claimedAt?.toMillis?.() ?? 0;
+
+          if (nowMs - claimedAtMs < PROCESSING_LEASE_MS) {
+            return false;
+          }
+        }
+      }
+
+      transaction.set(
+        messageRef,
+        {
+          messageId,
+          status: "processing",
+          claimedAt: now,
+          updatedAt: now,
+          attempts: (snapshot.data()?.attempts ?? 0) + 1,
+        },
+        { merge: true }
+      );
+
+      return true;
+    });
   } catch (error) {
-    handleFirestoreError(error, "WRITE", path);
+    handleFirestoreError(error, "CLAIM MESSAGE", documentPath);
+  }
+}
+
+export async function markIncomingMessageProcessed(
+  messageId: string
+): Promise<void> {
+  const documentId = getMessageDocumentId(messageId);
+  const documentPath = `${MESSAGE_COLLECTION}/${documentId}`;
+
+  try {
+    const db = getFirebase();
+
+    await db.collection(MESSAGE_COLLECTION).doc(documentId).set(
+      {
+        messageId,
+        status: "processed",
+        processedAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      },
+      { merge: true }
+    );
+  } catch (error) {
+    handleFirestoreError(error, "MARK PROCESSED", documentPath);
+  }
+}
+
+export async function markIncomingMessageFailed(
+  messageId: string,
+  reason?: string
+): Promise<void> {
+  const documentId = getMessageDocumentId(messageId);
+  const documentPath = `${MESSAGE_COLLECTION}/${documentId}`;
+
+  try {
+    const db = getFirebase();
+
+    await db.collection(MESSAGE_COLLECTION).doc(documentId).set(
+      {
+        messageId,
+        status: "failed",
+        failureReason: reason
+          ? reason.slice(0, 1000)
+          : "Unknown processing error",
+        failedAt: Timestamp.now(),
+        updatedAt: Timestamp.now(),
+      },
+      { merge: true }
+    );
+  } catch (error) {
+    handleFirestoreError(error, "MARK FAILED", documentPath);
   }
 }
